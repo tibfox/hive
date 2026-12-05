@@ -674,12 +674,61 @@ std::shared_ptr<full_block_type> full_block_type::create_with_pq_signatures_stri
   return create_from_uncompressed_block_data(std::move(stripped_bytes), stripped.size(), get_block_id());
 }
 
+std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>> full_block_type::get_pq_signatures() const
+{
+  std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>> result;
+  const std::vector<std::shared_ptr<full_transaction_type>>& transactions = get_full_transactions();
+  for (uint32_t i = 0; i < transactions.size(); ++i)
+    if (const hive::protocol::pq_signatures_extension* signatures = hive::protocol::find_pq_signatures(transactions[i]->get_transaction()))
+      result.emplace_back(i, *signatures);
+  return result;
+}
+
+std::shared_ptr<full_block_type> full_block_type::create_with_pq_signatures_restored(
+  const std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>>& signatures) const
+{
+  const std::vector<std::shared_ptr<full_transaction_type>>& transactions = get_full_transactions();
+  const auto& raw = get_uncompressed_block();
+  const char* block_begin = raw.raw_bytes.get();
+  size_t transactions_size = 0;
+  for (const std::shared_ptr<full_transaction_type>& transaction : transactions)
+    transactions_size += transaction->get_transaction_size();
+  FC_ASSERT(transactions_size <= raw.raw_size, "Malformed block");
+  std::vector<char> restored(block_begin, block_begin + raw.raw_size - transactions_size);
+  auto next = signatures.begin();
+  for (uint32_t i = 0; i < transactions.size(); ++i)
+  {
+    std::vector<char> bytes;
+    if (next != signatures.end() && next->first == i)
+      bytes = transactions[i]->get_serialized_transaction_with_pq_signatures((next++)->second);
+    else
+      bytes = transactions[i]->get_serialized_transaction_without_pq_signatures();
+    restored.insert(restored.end(), bytes.begin(), bytes.end());
+  }
+  FC_ASSERT(next == signatures.end(), "Post-quantum signatures for a transaction the block does not have");
+  std::unique_ptr<char[]> restored_bytes(new char[restored.size()]);
+  memcpy(restored_bytes.get(), restored.data(), restored.size());
+  std::shared_ptr<full_block_type> result = create_from_uncompressed_block_data(std::move(restored_bytes), restored.size(), get_block_id());
+
+  // only hand out a block whose signatures are the ones its header committed to
+  const checksum_type* declared = nullptr;
+  for (const auto& e : result->get_block().extensions)
+    if (e.which() == hive::protocol::block_header_extensions::tag<hive::protocol::pq_witness_root>::value)
+      declared = &e.get<hive::protocol::pq_witness_root>().merkle_root;
+  const std::optional<checksum_type> actual = compute_pq_witness_root(result->get_full_transactions());
+  FC_ASSERT(declared != nullptr && actual && *declared == *actual,
+            "Restored post-quantum signatures of block ${n} do not match its pq_witness_root", ("n", get_block_num()));
+  return result;
+}
+
 uint32_t full_block_type::get_block_weight() const
 {
-  size_t witness_size = 0;
+  // header and transaction count as they are, each transaction by its weight (equal to its size unless it has
+  // post-quantum signers): a block and its pruned copy weigh the same
+  size_t weight = get_uncompressed_block_size();
   for (const std::shared_ptr<full_transaction_type>& transaction : get_full_transactions())
-    witness_size += transaction->get_pq_witness_size();
-  return hive::protocol::pq_weight(get_uncompressed_block_size(), witness_size);
+    weight = weight - transaction->get_transaction_size() + transaction->get_transaction_weight();
+  return weight;
 }
 
 void full_block_type::compute_merkle_root() const

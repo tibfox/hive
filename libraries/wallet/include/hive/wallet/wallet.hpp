@@ -202,6 +202,30 @@ class wallet_api
       */
     pair<public_key_type,string>  get_private_key_from_password( const string& account, const string& role, const string& password )const;
 
+    /** Derives a post-quantum (ML-DSA-44) private key for a given role from the Master Password (PROTOTYPE).
+      *
+      * The key is independent of the secp256k1 role key: knowing that one (as a quantum attacker would) reveals
+      * nothing about it. Put the returned commitment into an authority, import the private key with import_key,
+      * and the wallet signs with it (registering its public key on first use).
+      *
+      * @param account  - the name of the account to retrieve key for
+      * @param role     - active | owner | posting | memo
+      * @param password - the Master Password to derive key from
+      *
+      * @return key commitment (what authorities list) and the private key text (PQMLDSA44_ + hex seed)
+      */
+    pair<public_key_type,string>  get_pq_private_key_from_password( const string& account, const string& role, const string& password )const;
+
+    /** Derives the post-quantum "twin" (ML-DSA-44) of an existing secp256k1 private key (PROTOTYPE).
+      *
+      * Only safe while secp256k1 is unbroken: register the twin's commitment in your authorities early.
+      *
+      * @param wif_key - the secp256k1 private key in WIF format
+      *
+      * @return key commitment and the private key text (PQMLDSA44_ + hex seed)
+      */
+    pair<public_key_type,string>  get_pq_twin_private_key( const string& wif_key )const;
+
     /** Returns transaction of a given ID.
       *
       * @param trx_id transaction ID
@@ -356,6 +380,8 @@ class wallet_api
     string serialize_transaction( const wallet_serializer_wrapper<signed_transaction>& tx) const;
 
     /** Imports a WIF Private Key into the wallet to be used to sign transactions by an account.
+      *
+      * Also accepts a post-quantum private key (PQMLDSA44_ + hex seed, see get_pq_private_key_from_password).
       *
       * example: import_key 5KQwrPbwdL6PhXujxW37FSSQZ1JiwsST4cqQzDeyXtP79zkvFD3
       *
@@ -1492,6 +1518,8 @@ FC_API( hive::wallet::wallet_api,
       (list_keys)
       (get_private_key)
       (get_private_key_from_password)
+      (get_pq_private_key_from_password)
+      (get_pq_twin_private_key)
       (normalize_brain_key)
 
       /// query api

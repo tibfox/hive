@@ -132,6 +132,12 @@ class full_block_type
     /// This block with all post-quantum signatures dropped, as a node that prunes them stores it: same header, id and
     /// transaction merkle root; the pq_witness_root extension stays but can no longer be checked.
     std::shared_ptr<full_block_type> create_with_pq_signatures_stripped() const;
+    /// the post-quantum signatures of this block, by transaction index (what create_with_pq_signatures_stripped() drops)
+    std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>> get_pq_signatures() const;
+    /// a pruned copy of a block with the given post-quantum signatures put back (same id); throws if the result does
+    /// not match the block's pq_witness_root
+    std::shared_ptr<full_block_type> create_with_pq_signatures_restored(
+      const std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>>& signatures) const;
 
     void decode_block() const; // immediately decompresses & unpacks the block, called by the worker thread
     const signed_block& get_block() const;

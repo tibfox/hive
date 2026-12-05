@@ -2791,7 +2791,7 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
 
   // post-quantum signatures are consensus-rejected until their hardfork, whatever the skip flags
   FC_ASSERT( has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) ||
-             ( !hive::protocol::has_pq_signatures( trx ) && hive::protocol::find_pq_key_registrations( trx ) == nullptr ),
+             !hive::protocol::has_pq_extensions( trx ),
              "Post-quantum signatures are not allowed before hardfork ${hf}", ("hf", HIVE_HARDFORK_1_29) );
 
   //Skip all manner of expiration and TaPoS checking if we're on block 1; It's impossible that the transaction is

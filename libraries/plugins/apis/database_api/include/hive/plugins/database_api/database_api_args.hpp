@@ -611,6 +611,24 @@ struct verify_signatures_return
   bool valid;
 };
 
+/// which of the given post-quantum key commitments are in the key registry (their public key is on chain), so a
+/// wallet knows whether a transaction has to register a key before it signs (see hive/protocol/pq_signatures.hpp)
+struct find_pq_public_keys_args
+{
+  std::vector< public_key_type > keys;
+};
+
+struct api_pq_public_key
+{
+  public_key_type commitment;
+  uint32_t        registered_in_block = 0;
+};
+
+struct find_pq_public_keys_return
+{
+  std::vector< api_pq_public_key > keys; ///< only the registered ones
+};
+
 struct is_known_transaction_args
 {
   transaction_id_type id;
@@ -856,6 +874,15 @@ FC_REFLECT( hive::plugins::database_api::verify_signatures_args,
 
 FC_REFLECT( hive::plugins::database_api::verify_signatures_return,
   (valid) )
+
+FC_REFLECT( hive::plugins::database_api::find_pq_public_keys_args,
+  (keys) )
+
+FC_REFLECT( hive::plugins::database_api::api_pq_public_key,
+  (commitment)(registered_in_block) )
+
+FC_REFLECT( hive::plugins::database_api::find_pq_public_keys_return,
+  (keys) )
 
 FC_REFLECT( hive::plugins::database_api::is_known_transaction_args,
   (id) )

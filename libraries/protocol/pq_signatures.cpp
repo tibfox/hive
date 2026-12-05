@@ -18,14 +18,19 @@ namespace
     return context;
   }
 
-  bool is_pq_signatures_extension( const transaction_extension& e )
+  template< typename Extension >
+  bool is( const transaction_extension& e )
   {
-    return e.which() == transaction_extension::tag< pq_signatures_extension >::value;
+    return e.which() == transaction_extension::tag< Extension >::value;
   }
 
-  bool is_pq_key_registration_extension( const transaction_extension& e )
+  template< typename Extension >
+  const Extension* find( const transaction& trx )
   {
-    return e.which() == transaction_extension::tag< pq_key_registration_extension >::value;
+    for( const auto& e : trx.extensions )
+      if( is< Extension >( e ) )
+        return &e.get< Extension >();
+    return nullptr;
   }
 
   const fc::pq::mldsa44::public_key_data& mldsa44_key( const pq_public_key& key )
@@ -50,13 +55,31 @@ namespace
     return s.get< mldsa44_signature >();
   }
 
-  transaction_extensions_type extensions_without_pq_signatures( const transaction_extensions_type& extensions )
+  /// packed size of one signature of the scheme a commitment names
+  size_t packed_signature_size( const public_key_type& key )
+  {
+    FC_ASSERT( (uint8_t)key.key_data.data[0] == HIVE_PQ_KEY_TAG_MLDSA44,
+               "Post-quantum signer is not a known post-quantum key commitment", ("key", key) );
+    static const size_t size = fc::raw::pack_size( pq_signature( mldsa44_signature() ) );
+    return size;
+  }
+
+  template< typename Predicate >
+  transaction_extensions_type extensions_without( const transaction_extensions_type& extensions, Predicate drop )
   {
     transaction_extensions_type result;
     for( const auto& e : extensions )
-      if( !is_pq_signatures_extension( e ) )
+      if( !drop( e ) )
         result.insert( e );
     return result;
+  }
+
+  template< typename Extension >
+  void replace_extension( transaction& trx, Extension&& ext )
+  {
+    // flat_set elements are immutable (and ordered by variant tag only): replace the entry
+    trx.extensions = extensions_without( trx.extensions, []( const transaction_extension& e ) { return is< std::decay_t< Extension > >( e ); } );
+    trx.extensions.insert( transaction_extension( std::forward< Extension >( ext ) ) );
   }
 }
 
@@ -114,10 +137,7 @@ pq_private_key_type derive_pq_private_key( const std::string& account, const std
 
 const pq_signatures_extension* find_pq_signatures( const transaction& trx )
 {
-  for( const auto& e : trx.extensions )
-    if( is_pq_signatures_extension( e ) )
-      return &e.get< pq_signatures_extension >();
-  return nullptr;
+  return find< pq_signatures_extension >( trx );
 }
 
 bool has_pq_signatures( const transaction& trx )
@@ -125,68 +145,127 @@ bool has_pq_signatures( const transaction& trx )
   return find_pq_signatures( trx ) != nullptr;
 }
 
+const pq_signers_extension* find_pq_signers( const transaction& trx )
+{
+  return find< pq_signers_extension >( trx );
+}
+
 size_t pq_signature_count( const transaction& trx )
 {
-  const pq_signatures_extension* ext = find_pq_signatures( trx );
-  return ext ? ext->signatures.size() : 0;
+  const pq_signers_extension* signers = find_pq_signers( trx );
+  return signers ? signers->keys.size() : 0;
+}
+
+const pq_key_registration_extension* find_pq_key_registrations( const transaction& trx )
+{
+  return find< pq_key_registration_extension >( trx );
+}
+
+size_t pq_key_registration_count( const transaction& trx )
+{
+  const pq_key_registration_extension* reg = find_pq_key_registrations( trx );
+  return reg ? reg->keys.size() : 0;
+}
+
+bool has_pq_extensions( const transaction& trx )
+{
+  for( const auto& e : trx.extensions )
+    if( e.which() != transaction_extension::tag< void_t >::value )
+      return true;
+  return false;
+}
+
+bool has_pq_signing_data( const transaction& trx )
+{
+  for( const auto& e : trx.extensions )
+    if( is< pq_signatures_extension >( e ) || is< pq_signers_extension >( e ) )
+      return true;
+  return false;
+}
+
+bool pq_signatures_need_registry( const transaction& trx )
+{
+  const pq_signers_extension* signers = find_pq_signers( trx );
+  if( signers == nullptr )
+    return false;
+  const auto in_trx = registered_in( trx );
+  for( const public_key_type& key : signers->keys )
+    if( in_trx.find( key ) == in_trx.end() )
+      return true;
+  return false;
 }
 
 transaction strip_pq_signatures( const transaction& trx )
 {
   transaction result( trx );
-  result.extensions = extensions_without_pq_signatures( trx.extensions );
+  result.extensions = extensions_without( trx.extensions, is< pq_signatures_extension > );
   return result;
 }
 
-const pq_key_registration_extension* find_pq_key_registrations( const transaction& trx )
+transaction strip_pq_signing_data( const transaction& trx )
 {
-  for( const auto& e : trx.extensions )
-    if( is_pq_key_registration_extension( e ) )
-      return &e.get< pq_key_registration_extension >();
-  return nullptr;
-}
-
-bool pq_signatures_need_registry( const transaction& trx )
-{
-  const pq_signatures_extension* ext = find_pq_signatures( trx );
-  if( ext == nullptr )
-    return false;
-  const auto in_trx = registered_in( trx );
-  for( const pq_signature& s : ext->signatures )
-    if( in_trx.find( mldsa44_sig( s ).key ) == in_trx.end() )
-      return true;
-  return false;
+  transaction result( trx );
+  result.extensions = extensions_without( trx.extensions,
+    []( const transaction_extension& e ) { return is< pq_signatures_extension >( e ) || is< pq_signers_extension >( e ); } );
+  return result;
 }
 
 size_t pq_witness_size( const transaction& trx )
 {
   for( const auto& e : trx.extensions )
-    if( is_pq_signatures_extension( e ) )
+    if( is< pq_signatures_extension >( e ) )
       return fc::raw::pack_size( e );
   return 0;
 }
 
-size_t pq_weight( size_t packed_size, size_t witness_size )
+size_t pq_declared_witness_size( const transaction& trx )
 {
-  FC_ASSERT( witness_size <= packed_size );
-  return packed_size - witness_size + ( witness_size + HIVE_PQ_WITNESS_SCALE_FACTOR - 1 ) / HIVE_PQ_WITNESS_SCALE_FACTOR;
+  const pq_signers_extension* signers = find_pq_signers( trx );
+  if( signers == nullptr || signers->keys.empty() )
+    return 0;
+  // the extension's variant tag, the vector length, then one fixed-size signature per signer
+  size_t size = fc::raw::pack_size( fc::unsigned_int( transaction_extension::tag< pq_signatures_extension >::value ) ) +
+                fc::raw::pack_size( fc::unsigned_int( (uint32_t)signers->keys.size() ) );
+  for( const public_key_type& key : signers->keys )
+    size += packed_signature_size( key );
+  return size;
+}
+
+size_t pq_weight( size_t packed_size, size_t present_witness_size, size_t declared_witness_size )
+{
+  FC_ASSERT( present_witness_size <= packed_size );
+  return packed_size - present_witness_size +
+         ( declared_witness_size + HIVE_PQ_WITNESS_SCALE_FACTOR - 1 ) / HIVE_PQ_WITNESS_SCALE_FACTOR;
 }
 
 void validate_pq_signatures( const transaction& trx )
 {
-  if( const pq_signatures_extension* ext = find_pq_signatures( trx ) )
+  const pq_signers_extension* signers = find_pq_signers( trx );
+  if( signers != nullptr )
   {
-    FC_ASSERT( !ext->signatures.empty(), "Post-quantum signatures extension must not be empty" );
-    FC_ASSERT( ext->signatures.size() <= HIVE_PQ_MAX_SIGNATURES_PER_TRANSACTION,
+    FC_ASSERT( !signers->keys.empty(), "Post-quantum signers extension must not be empty" );
+    FC_ASSERT( signers->keys.size() <= HIVE_PQ_MAX_SIGNATURES_PER_TRANSACTION,
                "Too many post-quantum signatures in one transaction",
-               ("count", ext->signatures.size())("max", HIVE_PQ_MAX_SIGNATURES_PER_TRANSACTION) );
-    for( const pq_signature& s : ext->signatures )
-      FC_ASSERT( (uint8_t)mldsa44_sig( s ).key.key_data.data[0] == HIVE_PQ_KEY_TAG_MLDSA44,
-                 "Post-quantum signature names a key that is not an ML-DSA-44 key commitment" );
+               ("count", signers->keys.size())("max", HIVE_PQ_MAX_SIGNATURES_PER_TRANSACTION) );
+    flat_set< public_key_type > seen;
+    for( const public_key_type& key : signers->keys )
+    {
+      packed_signature_size( key ); // known scheme
+      HIVE_ASSERT( seen.insert( key ).second, tx_duplicate_sig, "Duplicate signature detected", ("key", key) );
+    }
   }
 
-  // a registration may outlive its signatures (pruned block), so it is checked on its own here; that every
-  // registered key also signs is checked with the signatures (add_pq_signature_keys)
+  // the signatures may be missing (pruned transaction), but when present there is one per signer, of its scheme
+  if( const pq_signatures_extension* ext = find_pq_signatures( trx ) )
+  {
+    FC_ASSERT( signers != nullptr, "Post-quantum signatures without a post-quantum signers extension" );
+    FC_ASSERT( ext->signatures.size() == signers->keys.size(),
+               "Number of post-quantum signatures does not match the number of post-quantum signers",
+               ("signatures", ext->signatures.size())("signers", signers->keys.size()) );
+    for( const pq_signature& s : ext->signatures )
+      mldsa44_sig( s ); // all known commitments name ML-DSA-44 keys so far
+  }
+
   if( const pq_key_registration_extension* reg = find_pq_key_registrations( trx ) )
   {
     FC_ASSERT( !reg->keys.empty(), "Post-quantum key registration extension must not be empty" );
@@ -195,36 +274,35 @@ void validate_pq_signatures( const transaction& trx )
                ("count", reg->keys.size())("max", HIVE_PQ_MAX_SIGNATURES_PER_TRANSACTION) );
     flat_set< public_key_type > seen;
     for( const pq_public_key& k : reg->keys )
-      FC_ASSERT( seen.insert( pq_key_commitment( k ) ).second, "Duplicate post-quantum key registration" );
+    {
+      const public_key_type commitment = pq_key_commitment( k );
+      FC_ASSERT( seen.insert( commitment ).second, "Duplicate post-quantum key registration" );
+      // a registration proves possession: the key has to sign the transaction that registers it
+      FC_ASSERT( signers != nullptr &&
+                 std::find( signers->keys.begin(), signers->keys.end(), commitment ) != signers->keys.end(),
+                 "Registered post-quantum key does not sign the transaction", ("key", commitment) );
+    }
   }
 }
 
 bool add_pq_signature_keys( const transaction& trx, const digest_type& sig_digest, flat_set< public_key_type >& keys,
                             const pq_key_lookup* registry )
 {
-  const pq_signatures_extension* ext = find_pq_signatures( trx );
-  const auto in_trx = registered_in( trx );
-
-  if( registry == nullptr && !in_trx.empty() )
-  {
-    // a registration proves possession: every key a transaction registers must sign it
-    flat_set< public_key_type > signing;
-    if( ext != nullptr )
-      for( const pq_signature& s : ext->signatures )
-        signing.insert( mldsa44_sig( s ).key );
-    for( const auto& r : in_trx )
-      FC_ASSERT( signing.count( r.first ), "Registered post-quantum key does not sign the transaction",
-                 ("key", r.first) );
-  }
-
-  if( ext == nullptr )
+  const pq_signers_extension* signers = find_pq_signers( trx );
+  if( signers == nullptr )
     return true;
+  const pq_signatures_extension* ext = find_pq_signatures( trx );
+  FC_ASSERT( ext != nullptr, "Post-quantum signatures are missing (pruned transaction): they cannot be checked" );
+  FC_ASSERT( ext->signatures.size() == signers->keys.size(),
+             "Number of post-quantum signatures does not match the number of post-quantum signers" );
 
+  const auto in_trx = registered_in( trx );
   bool complete = true;
-  for( const pq_signature& s : ext->signatures )
+  for( size_t i = 0; i < signers->keys.size(); ++i )
   {
-    const mldsa44_signature& sig = mldsa44_sig( s );
-    const auto own = in_trx.find( sig.key );
+    const public_key_type& commitment = signers->keys[i];
+    const mldsa44_signature& sig = mldsa44_sig( ext->signatures[i] );
+    const auto own = in_trx.find( commitment );
     std::optional< fc::pq::mldsa44::public_key_data > looked_up;
     const fc::pq::mldsa44::public_key_data* key = nullptr;
 
@@ -241,16 +319,16 @@ bool add_pq_signature_keys( const transaction& trx, const digest_type& sig_diges
     {
       if( own != in_trx.end() )
         continue; // already checked without the registry
-      looked_up = ( *registry )( sig.key );
+      looked_up = ( *registry )( commitment );
       FC_ASSERT( looked_up.has_value(), "Unknown post-quantum key: register it by including it in the transaction",
-                 ("key", sig.key) );
+                 ("key", commitment) );
       key = &*looked_up;
     }
 
     FC_ASSERT( fc::pq::mldsa44::verify( *key, sig_digest.data(), sig_digest.data_size(), sig.signature,
                                         signature_context() ),
-               "Invalid post-quantum signature", ("key", sig.key) );
-    HIVE_ASSERT( keys.insert( sig.key ).second, tx_duplicate_sig, "Duplicate signature detected" );
+               "Invalid post-quantum signature", ("key", commitment) );
+    HIVE_ASSERT( keys.insert( commitment ).second, tx_duplicate_sig, "Duplicate signature detected" );
   }
   return complete;
 }
@@ -261,31 +339,26 @@ void register_pq_key( signed_transaction& trx, const pq_private_key_type& key )
   if( const pq_key_registration_extension* existing = find_pq_key_registrations( trx ) )
     ext = *existing;
   ext.keys.emplace_back( mldsa44_public_key{ fc::pq::mldsa44::public_key_from_seed( key ) } );
-
-  transaction_extensions_type extensions;
-  for( const auto& e : trx.extensions )
-    if( !is_pq_key_registration_extension( e ) )
-      extensions.insert( e );
-  extensions.insert( transaction_extension( std::move( ext ) ) );
-  trx.extensions = std::move( extensions );
+  replace_extension( trx, std::move( ext ) );
 }
 
 void sign_pq( signed_transaction& trx, const pq_private_key_type& key, const chain_id_type& chain_id, pack_type pack )
 {
+  // signer list and signatures are outside the signature digest: signers can sign in any order and independently
   const digest_type d = trx.sig_digest( chain_id, pack );
 
-  mldsa44_signature sig;
-  sig.key = pq_key_commitment( key );
-  sig.signature = fc::pq::mldsa44::sign( key, d.data(), d.data_size(), signature_context() );
-
-  pq_signatures_extension ext;
+  pq_signers_extension signers;
+  if( const pq_signers_extension* existing = find_pq_signers( trx ) )
+    signers = *existing;
+  pq_signatures_extension sigs;
   if( const pq_signatures_extension* existing = find_pq_signatures( trx ) )
-    ext = *existing;
-  ext.signatures.emplace_back( std::move( sig ) );
+    sigs = *existing;
 
-  // flat_set elements are immutable (and ordered by variant tag only): replace the entry
-  trx.extensions = extensions_without_pq_signatures( trx.extensions );
-  trx.extensions.insert( transaction_extension( std::move( ext ) ) );
+  signers.keys.push_back( pq_key_commitment( key ) );
+  sigs.signatures.emplace_back( mldsa44_signature{ fc::pq::mldsa44::sign( key, d.data(), d.data_size(), signature_context() ) } );
+
+  replace_extension( trx, std::move( signers ) );
+  replace_extension( trx, std::move( sigs ) );
 }
 
 bool block_has_pq_signatures( const signed_block& block )
@@ -301,7 +374,7 @@ signed_block strip_pq_signatures( const signed_block& block )
   signed_block result( block );
   for( signed_transaction& trx : result.transactions )
     if( has_pq_signatures( trx ) )
-      trx.extensions = extensions_without_pq_signatures( trx.extensions );
+      (transaction&)trx = strip_pq_signatures( trx );
   return result;
 }
 

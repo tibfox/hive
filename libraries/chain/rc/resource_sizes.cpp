@@ -16,6 +16,7 @@
 #include <hive/chain/detail/state/dhf_objects.hpp>
 #include <hive/chain/detail/state/transaction_object.hpp>
 #include <hive/chain/rc/rc_objects_multiindex.hpp>
+#include <hive/chain/detail/state/pq_public_key_object_multiindex.hpp>
 
 namespace hive { namespace chain {
 
@@ -120,6 +121,10 @@ state_object_size_info::state_object_size_info()
   // transaction
   transaction_base_size(
     SIZE( transaction_index::MULTIINDEX_NODE_TYPE, 128 ) * TEMPORARY_STATE_BYTE * 1 ), //multiply by signature expiration time (rounded up to full hours)
+
+  // post-quantum key registration: the key stays in state for good (authorities may refer to it for years)
+  pq_public_key_registration_size(
+    SIZE( pq_public_key_index::MULTIINDEX_NODE_TYPE, 1424 ) * PERSISTENT_STATE_BYTE ),
 
   // delegate vesting shares
   vesting_delegation_object_size(

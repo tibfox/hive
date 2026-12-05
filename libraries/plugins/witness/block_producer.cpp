@@ -194,7 +194,7 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
 
     // weight: post-quantum signature bytes count a quarter; the first transaction carrying them also adds the
     // pq_witness_root header extension
-    const size_t witness_size = full_transaction->get_pq_witness_size();
+    const size_t witness_size = full_transaction->get_pq_witness_size(); // non-zero: the block needs a pq_witness_root
     const size_t witness_root_size = ( witness_size && !has_pq_witness_root ) ? pq_witness_root_extension_size : 0;
     uint64_t new_total_size = total_block_size + full_transaction->get_transaction_weight() + witness_root_size;
     uint64_t new_raw_size = raw_block_size + full_transaction->get_transaction_size() + witness_root_size;
@@ -271,7 +271,7 @@ void block_producer::fill_block_with_transactions( const chain::account_name_typ
       continue;
     }
 
-    const size_t witness_size = full_transaction->get_pq_witness_size();
+    const size_t witness_size = full_transaction->get_pq_witness_size(); // non-zero: the block needs a pq_witness_root
     const size_t witness_root_size = ( witness_size && !has_pq_witness_root ) ? pq_witness_root_extension_size : 0;
     uint64_t new_total_size = total_block_size + full_transaction->get_transaction_weight() + witness_root_size;
     uint64_t new_raw_size = raw_block_size + full_transaction->get_transaction_size() + witness_root_size;

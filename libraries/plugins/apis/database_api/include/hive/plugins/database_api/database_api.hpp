@@ -147,6 +147,11 @@ class database_api
         */
       (verify_signatures)
 
+      /**
+       * @brief Which of the given post-quantum key commitments have their public key registered on chain
+       */
+      (find_pq_public_keys)
+
       (is_known_transaction)
     )
 

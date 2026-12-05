@@ -53,20 +53,37 @@ full_transaction_type::~full_transaction_type()
 namespace
 {
   /**
-   * Writes the serialized transaction slice as signers hash it: with its post-quantum signatures extension left out
-   * (see hive/protocol/pq_signatures.hpp). Extensions are the last field of a transaction and hold no assets, so the
-   * bytes before them are copied as they are and only the remaining extensions are packed again: no need to know
-   * whether the transaction was packed in legacy or HF26 format, and no lock is taken.
+   * Writes the serialized transaction slice with its extensions replaced by @p extensions (a subset of its own: without
+   * the post-quantum signatures, or without signatures and signer list; see hive/protocol/pq_signatures.hpp). Extensions
+   * are the last field of a transaction and hold no assets, so the bytes before them are copied as they are and only
+   * the remaining extensions are packed again: no need to know whether the transaction was packed in legacy or HF26
+   * format, and no lock is taken.
    */
   template<typename Encoder>
-  void write_transaction_without_pq_signatures(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
-                                               Encoder& enc)
+  void write_transaction_with_extensions(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
+                                         const hive::protocol::transaction_extensions_type& extensions, Encoder& enc)
   {
     const size_t extensions_size = fc::raw::pack_size(trx.extensions);
     FC_ASSERT(serialized.begin + extensions_size <= serialized.transaction_end, "Malformed transaction extensions");
     const char* extensions_begin = serialized.transaction_end - extensions_size;
     enc.write(serialized.begin, extensions_begin - serialized.begin);
-    fc::raw::pack(enc, hive::protocol::strip_pq_signatures(trx).extensions);
+    fc::raw::pack(enc, extensions);
+  }
+
+  /// the bytes signers sign and the id is taken from: without post-quantum signer list and signatures
+  template<typename Encoder>
+  void write_transaction_without_pq_signing_data(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
+                                                 Encoder& enc)
+  {
+    write_transaction_with_extensions(trx, serialized, hive::protocol::strip_pq_signing_data(trx).extensions, enc);
+  }
+
+  /// the permanent part of the transaction (without the signatures section): without post-quantum signatures only
+  template<typename Encoder>
+  void write_transaction_without_pq_signatures(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
+                                               Encoder& enc)
+  {
+    write_transaction_with_extensions(trx, serialized, hive::protocol::strip_pq_signatures(trx).extensions, enc);
   }
 }
 
@@ -90,6 +107,18 @@ std::vector<char> full_transaction_type::get_serialized_transaction_without_pq_s
   }
   vector_writer writer{result};
   write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, writer);
+  writer.write(serialized_transaction.transaction_end, serialized_transaction.signed_transaction_end - serialized_transaction.transaction_end);
+  return result;
+}
+
+std::vector<char> full_transaction_type::get_serialized_transaction_with_pq_signatures(const hive::protocol::pq_signatures_extension& signatures) const
+{
+  FC_ASSERT(!hive::protocol::has_pq_signatures(get_transaction()), "Transaction already carries post-quantum signatures");
+  hive::protocol::transaction_extensions_type extensions = get_transaction().extensions;
+  extensions.insert(hive::protocol::transaction_extension(signatures));
+  std::vector<char> result;
+  vector_writer writer{result};
+  write_transaction_with_extensions(get_transaction(), serialized_transaction, extensions, writer);
   writer.write(serialized_transaction.transaction_end, serialized_transaction.signed_transaction_end - serialized_transaction.transaction_end);
   return result;
 }
@@ -160,7 +189,8 @@ size_t full_transaction_type::get_pq_witness_size() const
 
 size_t full_transaction_type::get_transaction_weight() const
 {
-  return hive::protocol::pq_weight(get_transaction_size(), get_pq_witness_size());
+  // the declared witness size comes from the permanent signer list: a pruned copy weighs the same
+  return hive::protocol::pq_weight(get_transaction_size(), get_pq_witness_size(), hive::protocol::pq_declared_witness_size(get_transaction()));
 }
 
 const fc::ripemd160& full_transaction_type::get_legacy_transaction_message_hash() const
@@ -184,11 +214,11 @@ const hive::protocol::digest_type& full_transaction_type::get_digest() const
     std::lock_guard<std::mutex> guard(results_mutex);
     if (!has_digest_and_transaction_id.load(std::memory_order_consume))
     {
-      // post-quantum signatures sit in the transaction's extensions but are not hashed: re-serialize without them
-      if (BOOST_UNLIKELY(hive::protocol::has_pq_signatures(get_transaction())))
+      // post-quantum signers and signatures sit in the transaction's extensions but are not hashed: re-serialize without them
+      if (BOOST_UNLIKELY(hive::protocol::has_pq_signing_data(get_transaction())))
       {
         hive::protocol::digest_type::encoder enc;
-        write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, enc);
+        write_transaction_without_pq_signing_data(get_transaction(), serialized_transaction, enc);
         digest = enc.result();
       }
       else
@@ -206,8 +236,8 @@ hive::protocol::digest_type full_transaction_type::compute_sig_digest(const hive
 {
   hive::protocol::digest_type::encoder enc;
   fc::raw::pack(enc, chain_id);
-  if (BOOST_UNLIKELY(hive::protocol::has_pq_signatures(get_transaction())))
-    write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, enc);
+  if (BOOST_UNLIKELY(hive::protocol::has_pq_signing_data(get_transaction())))
+    write_transaction_without_pq_signing_data(get_transaction(), serialized_transaction, enc);
   else
     enc.write(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
   return enc.result();

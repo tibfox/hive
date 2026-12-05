@@ -32,9 +32,9 @@ digest_type signed_transaction::witness_digest( hive::protocol::pack_type pack )
 
 digest_type transaction::digest( hive::protocol::pack_type pack )const
 {
-  // post-quantum signatures are not part of what is hashed (and signed): see pq_signatures.hpp
-  if( has_pq_signatures( *this ) )
-    return strip_pq_signatures( *this ).digest( pack );
+  // post-quantum signers and signatures are not part of what is hashed (and signed): see pq_signatures.hpp
+  if( has_pq_signing_data( *this ) )
+    return strip_pq_signing_data( *this ).digest( pack );
 
   hive::protocol::serialization_mode_controller::pack_guard guard( pack );
   digest_type::encoder enc;
@@ -44,8 +44,8 @@ digest_type transaction::digest( hive::protocol::pack_type pack )const
 
 digest_type transaction::sig_digest( const chain_id_type& chain_id, hive::protocol::pack_type pack )const
 {
-  if( has_pq_signatures( *this ) )
-    return strip_pq_signatures( *this ).sig_digest( chain_id, pack );
+  if( has_pq_signing_data( *this ) )
+    return strip_pq_signing_data( *this ).sig_digest( chain_id, pack );
 
   digest_type::encoder enc;
 
@@ -121,7 +121,8 @@ void transaction::get_required_authorities(
     operation_get_required_authorities( op, active, owner, posting, witness, other );
 }
 
-flat_set<public_key_type> signed_transaction::get_signature_keys( const chain_id_type& chain_id, hive::protocol::pack_type pack )const
+flat_set<public_key_type> signed_transaction::get_signature_keys( const chain_id_type& chain_id, hive::protocol::pack_type pack,
+                                                                const pq_key_lookup* pq_registry )const
 { try {
   auto d = sig_digest( chain_id, pack );
   flat_set<public_key_type> result;
@@ -133,6 +134,8 @@ flat_set<public_key_type> signed_transaction::get_signature_keys( const chain_id
       "Duplicate signature detected" );
   }
   add_pq_signature_keys( *this, d, result );
+  if( pq_registry != nullptr && pq_signatures_need_registry( *this ) )
+    add_pq_signature_keys( *this, d, result, pq_registry );
   return result;
 } FC_CAPTURE_AND_RETHROW() }
 
@@ -144,7 +147,8 @@ set<public_key_type> signed_transaction::get_required_signatures(
   const authority_getter_i& getters,
   uint32_t max_recursion_depth,
   uint32_t max_membership,
-  uint32_t max_account_auths )const
+  uint32_t max_account_auths,
+  const pq_key_lookup* pq_registry )const
 {
   flat_set< account_name_type > required_active;
   flat_set< account_name_type > required_owner;
@@ -162,7 +166,7 @@ set<public_key_type> signed_transaction::get_required_signatures(
         result.insert( provided_sig.first );
   };
 
-  sign_state s( get_signature_keys( chain_id, hive::protocol::serialization_mode_controller::get_current_pack() ),
+  sign_state s( get_signature_keys( chain_id, hive::protocol::serialization_mode_controller::get_current_pack(), pq_registry ),
                  getters, &authority_getter_i::get_posting,
                  { allow_strict_and_mixed_authorities, max_recursion_depth, max_membership, max_account_auths } );
 
@@ -266,13 +270,14 @@ void signed_transaction::verify_authority(
   hive::protocol::pack_type pack,
   uint32_t max_recursion,
   uint32_t max_membership,
-  uint32_t max_account_auths) const
+  uint32_t max_account_auths,
+  const pq_key_lookup* pq_registry ) const
 { try {
   hive::protocol::verify_authority(
     allow_strict_and_mixed_authorities,
     allow_redundant_signatures,
     operations,
-    get_signature_keys(chain_id, pack),
+    get_signature_keys(chain_id, pack, pq_registry),
     getters,
     max_recursion,
     max_membership,

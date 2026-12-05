@@ -200,6 +200,7 @@ class chain_plugin_impl
     bool                             replay_in_memory = false;
     std::vector< std::string >       replay_memory_indices{};
     bool                             enable_block_log_compression = true;
+    uint32_t                         pq_signature_retention_blocks = 0;
     bool                             enable_block_log_auto_fixing = true;
     bool                             load_snapshot = false;
     std::string                      load_snapshot_name; // --load-snapshot
@@ -1018,6 +1019,7 @@ void chain_plugin_impl::initial_settings()
 
   bl_open_args.data_dir = db_open_args.data_dir;
   bl_open_args.enable_block_log_compression = enable_block_log_compression;
+  bl_open_args.pq_signature_retention_blocks = pq_signature_retention_blocks;
   bl_open_args.enable_block_log_auto_fixing = enable_block_log_auto_fixing;
   bl_open_args.block_log_compression_level = block_log_compression_level;
   bl_open_args.replay = replay;
@@ -1887,6 +1889,7 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
 #endif
       ("rc-stats-report-type", bpo::value<string>()->default_value( "REGULAR" ), "Level of detail of daily RC stat reports: NONE, MINIMAL, REGULAR, FULL. Default REGULAR." )
       ("rc-stats-report-output", bpo::value<string>()->default_value( "ILOG" ), "Where to put daily RC stat reports: DLOG, ILOG, NOTIFY, LOG_NOTIFY, JSONL. Default ILOG. JSONL puts output to rc_stats.jsonl" )
+      ("block-log-pq-signature-retention", bpo::value<uint32_t>()->default_value( 0 ), "Keep post-quantum signatures only for this many of the newest irreversible blocks (403200 = 14 days) and write blocks to the block log without them; older blocks are served and replayed without signatures. 0 keeps all signatures (archive node). Default 0." )
       ("block-log-split", bpo::value<int>()->default_value( 9999 ), "Whether the block log should be single file (-1), not used at all & keeping only head block in memory (0), or split into files each containing 1M blocks & keeping N full million latest blocks (N). Default 9999." )
       ("max-mempool-size", bpo::value<string>()->default_value( "100M" ), "Postponed transactions that exceed limit are dropped from pending. Setting 0 means only pending transactions that fit in reapplication window of 200ms will stay in mempool.")
       ("rc-flood-level", bpo::value<uint16_t>()->default_value( 20 ), "Number of full blocks that can be present in mempool before RC surcharge is applied. 0-65535. Default 20 (one minute of full blocks).")
@@ -2008,6 +2011,7 @@ void chain_plugin::plugin_initialize(const variables_map& options)
   my->validate_invariants = options.at( "validate-database-invariants" ).as<bool>();
   my->dump_memory_details = options.at( "dump-memory-details" ).as<bool>();
   my->enable_block_log_compression = options.at( "enable-block-log-compression" ).as<bool>();
+  my->pq_signature_retention_blocks = options.at( "block-log-pq-signature-retention" ).as<uint32_t>();
   my->enable_block_log_auto_fixing = options.at( "enable-block-log-auto-fixing" ).as<bool>();
   my->block_log_compression_level = options.at( "block-log-compression-level" ).as<int>();
   my->force_live_sync = options.at( "force-live-sync" ).as<bool>();

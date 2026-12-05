@@ -7,6 +7,9 @@
 #include <hive/chain/full_transaction.hpp>
 #include <hive/chain/full_block.hpp>
 #include <hive/chain/detail/state/pq_public_key_object_multiindex.hpp>
+#include <hive/chain/database_exceptions.hpp>
+#include <hive/chain/database_authority_getter.hpp>
+#include <hive/chain/rc/resource_count.hpp>
 
 #include <hive/protocol/pq_signatures.hpp>
 #include <hive/protocol/transaction.hpp>
@@ -208,6 +211,7 @@ BOOST_AUTO_TEST_CASE( digests_exclude_pq_signatures )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
     generate_block();
 
     for( pack_type p : { pack_type::legacy, pack_type::hf26 } )
@@ -227,17 +231,21 @@ BOOST_AUTO_TEST_CASE( digests_exclude_pq_signatures )
       const digest_type merkle = tx.merkle_digest( p );
       const digest_type witness = tx.witness_digest( p );
       BOOST_REQUIRE( merkle == witness );
+      const auto pending_merkle = tx.merkle_digest( p );
 
       sign_pq( tx, pq_key( "alice" ), db->get_chain_id(), p );
       sign_pq( tx, pq_key( "bob" ), db->get_chain_id(), p );
       BOOST_REQUIRE_EQUAL( pq_signature_count( tx ), 2u );
 
-      BOOST_TEST_MESSAGE( "  digest, id, signature digest and merkle digest ignore post-quantum signatures; the witness digest does not" );
+      BOOST_TEST_MESSAGE( "  digest, id and signature digest ignore signers and signatures; the merkle digest covers the "
+                          "(permanent) signer list but not the (prunable) signatures; the witness digest covers both" );
       BOOST_REQUIRE( tx.digest( p ) == digest );
       BOOST_REQUIRE( tx.id( p ) == id );
       BOOST_REQUIRE( tx.sig_digest( db->get_chain_id(), p ) == sig_digest );
-      BOOST_REQUIRE( tx.merkle_digest( p ) == merkle );
-      BOOST_REQUIRE( tx.witness_digest( p ) != witness );
+      BOOST_REQUIRE( tx.merkle_digest( p ) != pending_merkle );
+      BOOST_REQUIRE( tx.merkle_digest( p ) == signed_transaction( strip_pq_signatures( tx ) ).witness_digest( p ) );
+      BOOST_REQUIRE( tx.witness_digest( p ) != tx.merkle_digest( p ) );
+      BOOST_REQUIRE( find_pq_signers( tx ) != nullptr && find_pq_signers( tx )->keys.size() == 2 );
 
       BOOST_TEST_MESSAGE( "  protocol and chain (raw byte) paths agree, and both recover the key commitments" );
       const auto ecc = generate_private_key( "alice" );
@@ -283,6 +291,7 @@ BOOST_AUTO_TEST_CASE( commitments_can_be_registered_before_the_hardfork )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
     generate_block();
     BOOST_REQUIRE( !db->has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) );
 
@@ -318,6 +327,8 @@ BOOST_AUTO_TEST_CASE( pq_only_posting_authority )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice)(bob) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+    vest( "bob", HIVE_asset( 100'000 ) );
     generate_block();
     inject_hardfork( HIVE_HARDFORK_1_29 );
 
@@ -377,6 +388,7 @@ BOOST_AUTO_TEST_CASE( hybrid_active_authority )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
     fund( "alice", HIVE_asset( 10'000 ) );
     generate_block();
     inject_hardfork( HIVE_HARDFORK_1_29 );
@@ -406,6 +418,7 @@ BOOST_AUTO_TEST_CASE( pq_signature_limits )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
     generate_block();
     inject_hardfork( HIVE_HARDFORK_1_29 );
     const auto alice_pq = pq_key( "alice" );
@@ -421,11 +434,33 @@ BOOST_AUTO_TEST_CASE( pq_signature_limits )
       require_failure( [&]{ push_transaction( t ); }, "Duplicate signature" );
     }
 
-    BOOST_TEST_MESSAGE( "An empty post-quantum signatures extension is invalid" );
+    BOOST_TEST_MESSAGE( "An empty post-quantum signer list is invalid" );
     {
       signed_transaction t = make_transaction( posting_op( "alice" ) );
-      t.extensions.insert( transaction_extension( pq_signatures_extension() ) );
+      t.extensions.insert( transaction_extension( pq_signers_extension() ) );
       require_failure( [&]{ push_transaction( t ); }, "must not be empty" );
+    }
+
+    BOOST_TEST_MESSAGE( "Signatures need a signer list, and exactly one signature per signer" );
+    {
+      signed_transaction t = make_transaction( posting_op( "alice" ) );
+      sign_pq( t, alice_pq, db->get_chain_id(), pack() );
+      signed_transaction no_signers = t;
+      no_signers.extensions.clear();
+      no_signers.extensions.insert( transaction_extension( *find_pq_signatures( t ) ) );
+      require_failure( [&]{ push_transaction( no_signers ); }, "without a post-quantum signers extension" );
+      sign_pq( t, pq_key( "bob" ), db->get_chain_id(), pack() );
+      pq_signatures_extension one_missing = *find_pq_signatures( t );
+      one_missing.signatures.pop_back();
+      replace_pq_signatures( t, one_missing );
+      require_failure( [&]{ push_transaction( t ); }, "does not match the number of post-quantum signers" );
+    }
+
+    BOOST_TEST_MESSAGE( "A transaction whose signatures were pruned cannot be pushed live" );
+    {
+      signed_transaction t = make_pq_signed( posting_op( "alice", "{\"pruned\":1}" ), { alice_pq } );
+      (transaction&)t = strip_pq_signatures( t );
+      require_failure( [&]{ push_transaction( t ); }, "Post-quantum signatures are missing" );
     }
 
     BOOST_TEST_MESSAGE( "More than the per-transaction maximum is invalid" );
@@ -450,6 +485,8 @@ BOOST_AUTO_TEST_CASE( key_registry )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice)(bob) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+    vest( "bob", HIVE_asset( 100'000 ) );
     generate_block();
     inject_hardfork( HIVE_HARDFORK_1_29 );
     const auto alice_pq = pq_key( "alice" );
@@ -537,12 +574,101 @@ BOOST_AUTO_TEST_CASE( key_registry )
   FC_LOG_AND_RETHROW()
 }
 
+BOOST_AUTO_TEST_CASE( rc_and_weight_survive_pruning )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+    generate_block();
+    inject_hardfork( HIVE_HARDFORK_1_29 );
+    const auto alice_pq = pq_key( "alice" );
+
+    BOOST_TEST_MESSAGE( "Weight and RC of a transaction and of its pruned copy are the same (replays must agree)" );
+    signed_transaction tx = make_transaction( posting_op( "alice" ) );
+    register_pq_key( tx, alice_pq );
+    sign_pq( tx, alice_pq, db->get_chain_id(), pack() );
+    signed_transaction pruned = tx;
+    (transaction&)pruned = strip_pq_signatures( tx );
+
+    auto full_tx = full_transaction_type::create_from_signed_transaction( tx, pack(), false );
+    auto pruned_tx = full_transaction_type::create_from_signed_transaction( pruned, pack(), false );
+    BOOST_REQUIRE_EQUAL( full_tx->get_transaction_weight(), pruned_tx->get_transaction_weight() );
+    BOOST_REQUIRE( full_tx->get_transaction_size() > pruned_tx->get_transaction_size() );
+    BOOST_REQUIRE_EQUAL( pq_declared_witness_size( tx ), full_tx->get_pq_witness_size() );
+    BOOST_REQUIRE_EQUAL( pq_declared_witness_size( pruned ), full_tx->get_pq_witness_size() );
+    BOOST_REQUIRE_EQUAL( pruned_tx->get_pq_witness_size(), 0u );
+
+    const fc::time_point_sec now = db->head_block_time();
+    count_resources_result full_usage, pruned_usage;
+    count_resources( tx, full_tx->get_transaction_weight(), full_usage, now );
+    count_resources( pruned, pruned_tx->get_transaction_weight(), pruned_usage, now );
+    for( size_t i = 0; i < full_usage.size(); ++i )
+      BOOST_REQUIRE_EQUAL( full_usage[i], pruned_usage[i] );
+
+    BOOST_TEST_MESSAGE( "A registration pays for the state it takes, a post-quantum signer for its verification" );
+    signed_transaction by_reference = make_transaction( posting_op( "alice" ) );
+    sign_pq( by_reference, alice_pq, db->get_chain_id(), pack() );
+    signed_transaction unsigned_tx = make_transaction( posting_op( "alice" ) );
+    count_resources_result ref_usage, unsigned_usage;
+    auto ref_tx = full_transaction_type::create_from_signed_transaction( by_reference, pack(), false );
+    auto plain_tx = full_transaction_type::create_from_signed_transaction( unsigned_tx, pack(), false );
+    count_resources( by_reference, ref_tx->get_transaction_weight(), ref_usage, now );
+    count_resources( unsigned_tx, plain_tx->get_transaction_weight(), unsigned_usage, now );
+    BOOST_REQUIRE( full_usage[ resource_state_bytes ] > ref_usage[ resource_state_bytes ] );
+    BOOST_REQUIRE( ref_usage[ resource_execution_time ] > unsigned_usage[ resource_execution_time ] );
+    // history bytes are charged on weight: a quarter of the 2.4 KB signature
+    BOOST_REQUIRE( ref_usage[ resource_history_bytes ] < (int64_t)ref_tx->get_transaction_size() / 2 );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( api_verification_uses_the_registry )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+    generate_block();
+    inject_hardfork( HIVE_HARDFORK_1_29 );
+    const auto alice_pq = pq_key( "alice" );
+    set_posting( "alice", single_key_authority( pq_key_commitment( alice_pq ) ), alice_private_key );
+    generate_block();
+    push_signed( posting_op( "alice", "{\"n\":1}" ), { alice_pq } ); // registers the key
+    generate_block();
+
+    signed_transaction tx = make_pq_signed( posting_op( "alice", "{\"n\":2}" ), { alice_pq } );
+    BOOST_REQUIRE( find_pq_key_registrations( tx ) == nullptr );
+    const auto getter = database_authority_getter( *db );
+    const pq_key_lookup registry = [&]( const public_key_type& c ) { return db->find_pq_public_key( c ); };
+
+    BOOST_TEST_MESSAGE( "Without the registry (old API behaviour) the signature by a registered key does not count" );
+    require_failure( [&]{ tx.verify_authority( true, true, db->get_chain_id(), getter, pack(), HIVE_MAX_SIG_CHECK_DEPTH ); },
+      "Missing Posting Authority" );
+
+    BOOST_TEST_MESSAGE( "With the registry (database_api verify_authority, get_required_signatures) it does" );
+    tx.verify_authority( true, true, db->get_chain_id(), getter, pack(), HIVE_MAX_SIG_CHECK_DEPTH,
+                         HIVE_MAX_AUTHORITY_MEMBERSHIP, HIVE_MAX_SIG_CHECK_ACCOUNTS, &registry );
+    BOOST_REQUIRE( tx.get_signature_keys( db->get_chain_id(), pack(), &registry ).count( pq_key_commitment( alice_pq ) ) );
+    const auto required = tx.get_required_signatures( true, true, db->get_chain_id(), flat_set< public_key_type >(), getter,
+      HIVE_MAX_SIG_CHECK_DEPTH, HIVE_MAX_AUTHORITY_MEMBERSHIP, HIVE_MAX_SIG_CHECK_ACCOUNTS, &registry );
+    BOOST_REQUIRE( required.empty() ); // nothing more needed
+
+    BOOST_TEST_MESSAGE( "The registry lookup behind find_pq_public_keys" );
+    BOOST_REQUIRE( db->find_pq_public_key( pq_key_commitment( alice_pq ) ).has_value() );
+    BOOST_REQUIRE( !db->find_pq_public_key( pq_key_commitment( pq_key( "nobody" ) ) ).has_value() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 // default clean_database_fixture: starts at HF29, needed by the hand-made blocks below (no inject_hardfork history)
 struct pq_block_fixture : public clean_database_fixture
 {
-  pq_block_fixture() : clean_database_fixture( shared_file_size_big ) {}
+  pq_block_fixture( const config_arg_override_t& extra_config = config_arg_override_t() )
+    : clean_database_fixture( shared_file_size_big, fc::optional< uint32_t >(), true, 9999, HIVE_INITIAL_TEST_SUPPLY,
+                              HBD_INITIAL_TEST_SUPPLY, HP_INITIAL_TEST_SUPPLY, extra_config ) {}
   virtual ~pq_block_fixture() {}
 
   pack_type pack() const { return serialization_mode_controller::get_current_pack(); }
@@ -596,6 +722,8 @@ BOOST_AUTO_TEST_CASE( witness_root_and_weight )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice)(bob) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+    vest( "bob", HIVE_asset( 100'000 ) );
     generate_block();
     BOOST_REQUIRE( db->has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) );
     const auto alice_pq = pq_key( "alice" );
@@ -654,11 +782,14 @@ BOOST_AUTO_TEST_CASE( witness_root_and_weight )
     BOOST_REQUIRE_EQUAL( size - pruned->get_uncompressed_block_size(), block->get_full_transactions()[0]->get_pq_witness_size() );
     // the key registration is not witness data: it survives pruning, so a replay rebuilds the registry
     BOOST_REQUIRE( find_pq_key_registrations( pruned->get_block().transactions[0] ) != nullptr );
-    // all of the stripped block is permanent: it weighs its size
-    BOOST_REQUIRE_EQUAL( pruned->get_block_weight(), pruned->get_uncompressed_block_size() );
+    // the pruned copy weighs as much as the block (weight comes from the permanent signer list): replays agree
+    BOOST_REQUIRE_EQUAL( pruned->get_block_weight(), weight );
 
     BOOST_TEST_MESSAGE( "A pruned block is refused with signature checks on, accepted without them (replay, checkpoint)" );
     require_failure( [&]{ db->validate_pq_witness_root( *pruned, 0 ); }, "does not carry (pruned)" );
+    // a bad copy, not a bad block: the p2p layer blames the peer and fetches the block again elsewhere
+    HIVE_REQUIRE_EXCEPTION( db->validate_pq_witness_root( *pruned, 0 ), "skip & skip_transaction_signatures",
+                            block_body_mismatch_exception );
     db->validate_pq_witness_root( *pruned, database::skip_transaction_signatures );
 
     BOOST_TEST_MESSAGE( "Altered signatures keep the block id but break the witness root" );
@@ -692,6 +823,7 @@ BOOST_AUTO_TEST_CASE( pruned_blocks_apply_without_signature_checks )
   try
   {
     ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
     generate_block();
     const auto alice_pq = pq_key( "alice" );
     {
@@ -711,6 +843,7 @@ BOOST_AUTO_TEST_CASE( pruned_blocks_apply_without_signature_checks )
     const full_transaction_ptr stripped_tx = full( stripped );
     BOOST_REQUIRE( stripped_tx->get_transaction_id() == full_tx->get_transaction_id() );
     BOOST_REQUIRE( stripped_tx->get_merkle_digest() == full_tx->get_merkle_digest() );
+    BOOST_REQUIRE_EQUAL( stripped_tx->get_transaction_weight(), full_tx->get_transaction_weight() );
 
     block_header_extensions_type with_root;
     with_root.insert( block_header_extensions( pq_witness_root{ root } ) );
@@ -718,7 +851,7 @@ BOOST_AUTO_TEST_CASE( pruned_blocks_apply_without_signature_checks )
     BOOST_TEST_MESSAGE( "A live node refuses a block whose post-quantum signatures were pruned" );
     {
       auto pruned = make_block( 1, { stripped_tx }, with_root );
-      require_failure( [&]{ push_block( pruned ); }, "does not carry (pruned)" );
+      HIVE_REQUIRE_EXCEPTION( push_block( pruned ), "skip & skip_transaction_signatures", block_body_mismatch_exception );
       BOOST_REQUIRE( !db->is_known_transaction( full_tx->get_transaction_id() ) );
     }
 
@@ -750,7 +883,102 @@ BOOST_AUTO_TEST_CASE( pruned_blocks_apply_without_signature_checks )
       block_header_extensions_type bogus;
       bogus.insert( block_header_extensions( pq_witness_root{ checksum_type::hash( std::string( "bogus" ) ) } ) );
       require_failure( [&]{ push_block( make_block( 1, { full( t ) }, bogus ) ); }, "do not match its pq_witness_root" );
+      HIVE_REQUIRE_EXCEPTION( push_block( make_block( 1, { full( t ) }, bogus ) ), "*declared == *actual",
+                              block_body_mismatch_exception );
     }
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// a node that keeps post-quantum signatures only for the newest 40 blocks
+struct pq_pruning_fixture : public pq_block_fixture
+{
+  static constexpr uint32_t retention = 40;
+  pq_pruning_fixture() : pq_block_fixture( { config_line_t( { "block-log-pq-signature-retention", { std::to_string( retention ) } } ) } ) {}
+  virtual ~pq_pruning_fixture() {}
+
+  fc::path witness_dir() const { return theApp.data_dir() / "blockchain" / "pq_witnesses"; }
+
+  size_t witness_files() const
+  {
+    size_t n = 0;
+    if( fc::exists( witness_dir() ) )
+      for( fc::directory_iterator it( witness_dir() ), end; it != end; ++it )
+        ++n;
+    return n;
+  }
+};
+
+BOOST_FIXTURE_TEST_SUITE( pq_pruning_tests, pq_pruning_fixture )
+
+BOOST_AUTO_TEST_CASE( rolling_window )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+    generate_block();
+    const auto alice_pq = pq_key( "alice" );
+    {
+      account_update2_operation op;
+      op.account = "alice";
+      op.posting = single_key_authority( pq_key_commitment( alice_pq ) );
+      push_transaction( op, alice_private_key );
+    }
+    generate_block();
+
+    push_transaction( pq_transaction( "alice", alice_pq, "{\"window\":1}" ) );
+    generate_block();
+    const uint32_t block_num = db->head_block_num();
+    const auto produced = get_chain_plugin().block_reader().get_block_by_number( block_num );
+    BOOST_REQUIRE( block_has_pq_signatures( produced->get_block() ) );
+    const block_id_type id = produced->get_block_id();
+    const uint32_t weight = produced->get_block_weight();
+
+    BOOST_TEST_MESSAGE( "Once irreversible, the block goes to the block log without signatures, which are kept aside" );
+    for( int i = 0; i < 200 && db->get_last_irreversible_block_num() < block_num; ++i )
+      generate_block();
+    BOOST_REQUIRE( db->get_last_irreversible_block_num() >= block_num );
+    BOOST_REQUIRE( witness_files() > 0 );
+
+    BOOST_TEST_MESSAGE( "Within the window the node still serves the full block" );
+    {
+      const auto served = get_chain_plugin().block_reader().get_block_by_number( block_num );
+      BOOST_REQUIRE( served->get_block_id() == id );
+      BOOST_REQUIRE( block_has_pq_signatures( served->get_block() ) );
+      db->validate_pq_witness_root( *served, 0 ); // fully verifiable
+    }
+
+    BOOST_TEST_MESSAGE( "Beyond the window the signatures are dropped, and the block is served pruned" );
+    for( int i = 0; i < 400 && db->get_last_irreversible_block_num() < block_num + 2 * retention; ++i )
+      generate_block();
+    BOOST_REQUIRE( db->get_last_irreversible_block_num() >= block_num + 2 * retention );
+    {
+      const auto served = get_chain_plugin().block_reader().get_block_by_number( block_num );
+      BOOST_REQUIRE( served->get_block_id() == id );
+      BOOST_REQUIRE( !block_has_pq_signatures( served->get_block() ) );
+      BOOST_REQUIRE_EQUAL( served->get_block_weight(), weight );
+      BOOST_REQUIRE( served->get_block().transaction_merkle_root ==
+                     full_block_type::compute_merkle_root( served->get_full_transactions() ) );
+      db->validate_pq_witness_root( *served, database::skip_transaction_signatures );
+    }
+    // no signatures left in the window: no file left either
+    BOOST_REQUIRE_EQUAL( witness_files(), 0u );
+
+    BOOST_TEST_MESSAGE( "Signatures by the key still verify live: the registry survived pruning" );
+    custom_json_operation op;
+    op.required_posting_auths.insert( "alice" );
+    op.id = "pq_test";
+    op.json = "{\"window\":2}";
+    signed_transaction next;
+    next.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    next.operations.push_back( op );
+    sign_pq( next, alice_pq, db->get_chain_id(), pack() );
+    push_transaction( next );
+    generate_block();
     validate_database();
   }
   FC_LOG_AND_RETHROW()

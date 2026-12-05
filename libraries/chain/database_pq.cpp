@@ -1,6 +1,7 @@
 #include <hive/chain/detail/state/pq_public_key_object_multiindex.hpp>
 
 #include <hive/chain/database.hpp>
+#include <hive/chain/database_exceptions.hpp>
 #include <hive/chain/full_block.hpp>
 #include <hive/chain/index.hpp>
 #include <hive/protocol/hardfork.hpp>
@@ -72,11 +73,12 @@ void database::validate_pq_witness_root( const full_block_type& full_block, uint
 
   if( actual )
   {
-    FC_ASSERT( declared != nullptr,
+    // Every failure here is a block_body_mismatch_exception: the header, block id and transaction merkle root do not
+    // cover post-quantum signatures, so a bad copy says nothing about the block itself. The node blames only the peer
+    // that sent this copy and fetches the block again elsewhere, instead of remembering the id as invalid.
+    HIVE_ASSERT( declared != nullptr, block_body_mismatch_exception,
       "Block ${n} carries post-quantum signatures but no pq_witness_root header extension", ("n", full_block.get_block_num()) );
-    // a mismatch means the signatures were altered after the block was produced (the header, block id and transaction
-    // merkle root do not cover them), so the same block may still arrive intact from another peer
-    FC_ASSERT( *declared == *actual,
+    HIVE_ASSERT( *declared == *actual, block_body_mismatch_exception,
       "Post-quantum signatures of block ${n} do not match its pq_witness_root: altered or partially pruned",
       ("n", full_block.get_block_num())("declared", *declared)("actual", *actual) );
   }
@@ -84,7 +86,7 @@ void database::validate_pq_witness_root( const full_block_type& full_block, uint
   {
     // the block committed to post-quantum signatures that it no longer carries: a block log with pruned signatures.
     // Fine when signatures are not checked anyway (replay, sync below a checkpoint), never for a live block.
-    FC_ASSERT( skip & skip_transaction_signatures,
+    HIVE_ASSERT( skip & skip_transaction_signatures, block_body_mismatch_exception,
       "Block ${n} commits to post-quantum signatures that it does not carry (pruned); it can only be applied "
       "without signature checks (replay, or sync below a checkpoint)", ("n", full_block.get_block_num()) );
   }

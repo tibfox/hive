@@ -71,7 +71,8 @@ namespace hive { namespace protocol {
       const authority_getter_i& authority_getters,
       uint32_t max_recursion = HIVE_MAX_SIG_CHECK_DEPTH,
       uint32_t max_membership = HIVE_MAX_AUTHORITY_MEMBERSHIP,
-      uint32_t max_account_auths = HIVE_MAX_SIG_CHECK_ACCOUNTS
+      uint32_t max_account_auths = HIVE_MAX_SIG_CHECK_ACCOUNTS,
+      const pq_key_lookup* pq_registry = nullptr // to count signatures by registered post-quantum keys
       )const;
 
     void verify_authority(
@@ -82,7 +83,8 @@ namespace hive { namespace protocol {
       hive::protocol::pack_type pack,
       uint32_t max_recursion/* = HIVE_MAX_SIG_CHECK_DEPTH*/,
       uint32_t max_membership = HIVE_MAX_AUTHORITY_MEMBERSHIP,
-      uint32_t max_account_auths = HIVE_MAX_SIG_CHECK_ACCOUNTS
+      uint32_t max_account_auths = HIVE_MAX_SIG_CHECK_ACCOUNTS,
+      const pq_key_lookup* pq_registry = nullptr // to check signatures by registered post-quantum keys
       )const;
 
     set<public_key_type> minimize_required_signatures(
@@ -95,10 +97,13 @@ namespace hive { namespace protocol {
       uint32_t max_account_auths = HIVE_MAX_SIG_CHECK_ACCOUNTS
       ) const;
 
-    flat_set<public_key_type> get_signature_keys( const chain_id_type& chain_id, hive::protocol::pack_type pack )const;
+    /// keys of all signatures; signatures by registered post-quantum keys only with pq_registry (else skipped)
+    flat_set<public_key_type> get_signature_keys( const chain_id_type& chain_id, hive::protocol::pack_type pack,
+                                                  const pq_key_lookup* pq_registry = nullptr )const;
 
     vector<signature_type> signatures;
     /// leaf of the block's transaction merkle root: the whole signed transaction except post-quantum signatures
+    /// (the post-quantum signer list is included, like ECDSA signatures)
     digest_type merkle_digest(hive::protocol::pack_type pack)const;
     /// hash of the whole signed transaction, post-quantum signatures included (leaf of the block's pq_witness_root)
     digest_type witness_digest(hive::protocol::pack_type pack)const;

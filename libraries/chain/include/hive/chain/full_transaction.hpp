@@ -160,6 +160,8 @@ struct full_transaction_type
 
     /// the serialized transaction without its post-quantum signatures (what a node that prunes them stores)
     std::vector<char> get_serialized_transaction_without_pq_signatures() const;
+    /// the serialized transaction with the given post-quantum signatures put back (it must not carry any)
+    std::vector<char> get_serialized_transaction_with_pq_signatures(const hive::protocol::pq_signatures_extension& signatures) const;
 
     /// Allows to sign transaction and append signature to the underlying signed_transaction::signatures container;
     void sign_transaction(const std::vector<hive::protocol::private_key_type>& keys, const chain_id_type& chain_id,

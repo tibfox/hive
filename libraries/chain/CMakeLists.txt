@@ -32,6 +32,7 @@ set( SOURCES
              database_rc_delegation.cpp
              database_state_stamp.cpp
              database_pq.cpp
+             pq_witness_store.cpp
 
              full_block.cpp
              full_transaction.cpp
