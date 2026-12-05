@@ -39,7 +39,7 @@ full_transaction_type::full_transaction_type()
 full_transaction_type::~full_transaction_type()
 {
   if (is_in_cache)
-    full_transaction_cache::get_instance().remove_from_cache(get_merkle_digest());
+    full_transaction_cache::get_instance().remove_from_cache(get_witness_digest());
   number_of_instances_destroyed.fetch_add(1, std::memory_order_relaxed);
 
   if (validation_attempted.load(std::memory_order_relaxed) && !validation_accessed.load(std::memory_order_relaxed))
@@ -70,6 +70,30 @@ namespace
   }
 }
 
+namespace
+{
+  struct vector_writer
+  {
+    std::vector<char>& out;
+    void write(const char* data, size_t size) { out.insert(out.end(), data, data + size); }
+    void put(char c) { out.push_back(c); }
+  };
+}
+
+std::vector<char> full_transaction_type::get_serialized_transaction_without_pq_signatures() const
+{
+  std::vector<char> result;
+  if (!hive::protocol::has_pq_signatures(get_transaction()))
+  {
+    result.assign(serialized_transaction.begin, serialized_transaction.signed_transaction_end);
+    return result;
+  }
+  vector_writer writer{result};
+  write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, writer);
+  writer.write(serialized_transaction.transaction_end, serialized_transaction.signed_transaction_end - serialized_transaction.transaction_end);
+  return result;
+}
+
 const signed_transaction& full_transaction_type::get_transaction() const
 { 
   if (std::holds_alternative<contained_in_block_info>(storage))
@@ -93,11 +117,50 @@ const hive::protocol::digest_type& full_transaction_type::get_merkle_digest() co
     std::lock_guard<std::mutex> guard(results_mutex);
     if (!has_merkle_digest.load(std::memory_order_consume))
     {
-      merkle_digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.signed_transaction_end - serialized_transaction.begin);
+      if (BOOST_UNLIKELY(hive::protocol::has_pq_signatures(get_transaction())))
+      {
+        hive::protocol::digest_type::encoder enc;
+        write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, enc);
+        enc.write(serialized_transaction.transaction_end, serialized_transaction.signed_transaction_end - serialized_transaction.transaction_end);
+        merkle_digest = enc.result();
+      }
+      else
+        merkle_digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.signed_transaction_end - serialized_transaction.begin);
       has_merkle_digest.store(true, std::memory_order_release);
     }
   }
   return merkle_digest;
+}
+
+const hive::protocol::digest_type& full_transaction_type::get_witness_digest() const
+{
+  if (!has_witness_digest.load(std::memory_order_consume))
+  {
+    std::lock_guard<std::mutex> guard(results_mutex);
+    if (!has_witness_digest.load(std::memory_order_consume))
+    {
+      witness_digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.signed_transaction_end - serialized_transaction.begin);
+      has_witness_digest.store(true, std::memory_order_release);
+    }
+  }
+  return witness_digest;
+}
+
+const hive::protocol::digest_type& full_transaction_type::get_sig_digest() const
+{
+  if (!has_signature_info.load(std::memory_order_consume))
+    compute_signature_keys();
+  return signature_info.sig_digest;
+}
+
+size_t full_transaction_type::get_pq_witness_size() const
+{
+  return hive::protocol::pq_witness_size(get_transaction());
+}
+
+size_t full_transaction_type::get_transaction_weight() const
+{
+  return hive::protocol::pq_weight(get_transaction_size(), get_pq_witness_size());
 }
 
 const fc::ripemd160& full_transaction_type::get_legacy_transaction_message_hash() const
@@ -656,7 +719,9 @@ full_transaction_ptr full_transaction_cache::add_to_cache(const full_transaction
       my->cache.erase(iter);
   });
 
-  auto result = my->cache.insert(std::make_pair(transaction->get_merkle_digest(), transaction));
+  // keyed on all bytes: two transactions that differ only in post-quantum signatures share their merkle digest and id,
+  // and one with a broken signature must not stand in for the valid one
+  auto result = my->cache.insert(std::make_pair(transaction->get_witness_digest(), transaction));
   if (result.second) // insert succeeded
   {
     transaction->set_is_in_cache();

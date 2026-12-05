@@ -5,6 +5,8 @@
 #include <hive/chain/detail/state/account_object.hpp>
 #include <hive/chain/detail/state/account_object_multiindex.hpp>
 #include <hive/chain/full_transaction.hpp>
+#include <hive/chain/full_block.hpp>
+#include <hive/chain/detail/state/pq_public_key_object_multiindex.hpp>
 
 #include <hive/protocol/pq_signatures.hpp>
 #include <hive/protocol/transaction.hpp>
@@ -12,6 +14,7 @@
 #include <fc/crypto/pq_dsa.hpp>
 
 #include "../db_fixture/clean_database_fixture.hpp"
+#include "../db_fixture/hived_fixture.hpp"
 
 using namespace hive::chain;
 using namespace hive::protocol;
@@ -50,6 +53,14 @@ authority single_key_authority( const public_key_type& key )
   return authority( 1, key, 1 );
 }
 
+// trx with its post-quantum signatures extension replaced by ext (other extensions kept)
+void replace_pq_signatures( signed_transaction& trx, const pq_signatures_extension& ext )
+{
+  transaction_extensions_type extensions = strip_pq_signatures( trx ).extensions;
+  extensions.insert( transaction_extension( ext ) );
+  trx.extensions = extensions;
+}
+
 // starts at HF28 so the tests can watch the behaviour change when HF29 activates
 struct pq_fixture : public clean_database_fixture
 {
@@ -84,14 +95,28 @@ struct pq_fixture : public clean_database_fixture
     return op;
   }
 
+  bool is_registered( const pq_private_key_type& key ) const
+  {
+    return db->find_pq_public_key( pq_key_commitment( key ) ).has_value();
+  }
+
+  // op signed with the given post-quantum keys (registering the ones the chain does not know yet), no secp256k1 keys
+  signed_transaction make_pq_signed( const operation& op, const std::vector< pq_private_key_type >& pq_keys )
+  {
+    signed_transaction tx = make_transaction( op );
+    for( const auto& k : pq_keys )
+      if( !is_registered( k ) )
+        register_pq_key( tx, k );
+    for( const auto& k : pq_keys )
+      sign_pq( tx, k, db->get_chain_id(), pack() );
+    return tx;
+  }
+
   // pushes op signed with the given post-quantum keys first, then the given secp256k1 keys
   full_transaction_ptr push_signed( const operation& op, const std::vector< pq_private_key_type >& pq_keys,
                                     const std::vector< fc::ecc::private_key >& ecc_keys = {} )
   {
-    signed_transaction tx = make_transaction( op );
-    for( const auto& k : pq_keys )
-      sign_pq( tx, k, db->get_chain_id(), pack() );
-    return push_transaction( tx, ecc_keys );
+    return push_transaction( make_pq_signed( op, pq_keys ), ecc_keys );
   }
 
   void set_posting( const std::string& account, const authority& posting, const fc::ecc::private_key& active_key )
@@ -191,20 +216,28 @@ BOOST_AUTO_TEST_CASE( digests_exclude_pq_signatures )
       BOOST_TEST_MESSAGE( std::string( "Pack type: " ) + ( p == pack_type::legacy ? "legacy" : "hf26" ) );
 
       signed_transaction tx = make_transaction( active_op( "alice", HIVE_INIT_MINER_NAME ) );
+      const digest_type unregistered_digest = tx.digest( p );
+      // key registrations are signed data: they change the digest, unlike signatures
+      register_pq_key( tx, pq_key( "alice" ) );
+      register_pq_key( tx, pq_key( "bob" ) );
+      BOOST_REQUIRE( tx.digest( p ) != unregistered_digest );
       const digest_type digest = tx.digest( p );
       const transaction_id_type id = tx.id( p );
       const digest_type sig_digest = tx.sig_digest( db->get_chain_id(), p );
       const digest_type merkle = tx.merkle_digest( p );
+      const digest_type witness = tx.witness_digest( p );
+      BOOST_REQUIRE( merkle == witness );
 
       sign_pq( tx, pq_key( "alice" ), db->get_chain_id(), p );
       sign_pq( tx, pq_key( "bob" ), db->get_chain_id(), p );
       BOOST_REQUIRE_EQUAL( pq_signature_count( tx ), 2u );
 
-      BOOST_TEST_MESSAGE( "  digest, id and signature digest ignore post-quantum signatures; the merkle digest does not" );
+      BOOST_TEST_MESSAGE( "  digest, id, signature digest and merkle digest ignore post-quantum signatures; the witness digest does not" );
       BOOST_REQUIRE( tx.digest( p ) == digest );
       BOOST_REQUIRE( tx.id( p ) == id );
       BOOST_REQUIRE( tx.sig_digest( db->get_chain_id(), p ) == sig_digest );
-      BOOST_REQUIRE( tx.merkle_digest( p ) != merkle );
+      BOOST_REQUIRE( tx.merkle_digest( p ) == merkle );
+      BOOST_REQUIRE( tx.witness_digest( p ) != witness );
 
       BOOST_TEST_MESSAGE( "  protocol and chain (raw byte) paths agree, and both recover the key commitments" );
       const auto ecc = generate_private_key( "alice" );
@@ -222,6 +255,24 @@ BOOST_AUTO_TEST_CASE( digests_exclude_pq_signatures )
       auto parsed = full_transaction_type::create_from_signed_transaction( signed_tx, p, false );
       BOOST_REQUIRE( parsed->get_transaction_id() == id );
       BOOST_REQUIRE( parsed->get_merkle_digest() == signed_tx.merkle_digest( p ) );
+      BOOST_REQUIRE( parsed->get_witness_digest() == signed_tx.witness_digest( p ) );
+      BOOST_REQUIRE( parsed->get_merkle_digest() != parsed->get_witness_digest() );
+
+      BOOST_TEST_MESSAGE( "  stripping the signatures at byte level gives the bytes of the stripped transaction" );
+      signed_transaction stripped_tx = signed_tx;
+      (transaction&)stripped_tx = strip_pq_signatures( signed_tx );
+      const std::vector< char > stripped_bytes = parsed->get_serialized_transaction_without_pq_signatures();
+      {
+        serialization_mode_controller::pack_guard g( p );
+        BOOST_REQUIRE( stripped_bytes == fc::raw::pack_to_vector( stripped_tx ) );
+      }
+      BOOST_REQUIRE( digest_type::hash( stripped_bytes.data(), stripped_bytes.size() ) == parsed->get_merkle_digest() );
+
+      BOOST_TEST_MESSAGE( "  weight: signature bytes count a quarter" );
+      const size_t size = parsed->get_transaction_size();
+      const size_t w = parsed->get_pq_witness_size();
+      BOOST_REQUIRE_EQUAL( size - w, stripped_bytes.size() );
+      BOOST_REQUIRE_EQUAL( parsed->get_transaction_weight(), size - w + ( w + 3 ) / 4 );
     }
   }
   FC_LOG_AND_RETHROW()
@@ -309,8 +360,7 @@ BOOST_AUTO_TEST_CASE( pq_only_posting_authority )
       sign_pq( t, alice_pq, db->get_chain_id(), pack() );
       pq_signatures_extension ext = *find_pq_signatures( t );
       ext.signatures[0].get< mldsa44_signature >().signature.data[ 7 ] ^= 0x40;
-      t.extensions.clear();
-      t.extensions.insert( transaction_extension( ext ) );
+      replace_pq_signatures( t, ext );
       require_failure( [&]{ push_transaction( t ); }, "Invalid post-quantum signature" );
     }
 
@@ -365,6 +415,7 @@ BOOST_AUTO_TEST_CASE( pq_signature_limits )
     BOOST_TEST_MESSAGE( "The same post-quantum key twice is a duplicate signature" );
     {
       signed_transaction t = make_transaction( posting_op( "alice" ) );
+      register_pq_key( t, alice_pq );
       sign_pq( t, alice_pq, db->get_chain_id(), pack() );
       sign_pq( t, alice_pq, db->get_chain_id(), pack() );
       require_failure( [&]{ push_transaction( t ); }, "Duplicate signature" );
@@ -388,6 +439,318 @@ BOOST_AUTO_TEST_CASE( pq_signature_limits )
     BOOST_TEST_MESSAGE( "An unneeded post-quantum signature is tolerated, like a redundant secp256k1 one since HF28" );
     push_signed( posting_op( "alice" ), { alice_pq, pq_key( "mallory" ) } );
     generate_block();
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+
+BOOST_AUTO_TEST_CASE( key_registry )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice)(bob) );
+    generate_block();
+    inject_hardfork( HIVE_HARDFORK_1_29 );
+    const auto alice_pq = pq_key( "alice" );
+    set_posting( "alice", single_key_authority( pq_key_commitment( alice_pq ) ), alice_private_key );
+    generate_block();
+    BOOST_REQUIRE( !is_registered( alice_pq ) );
+
+    BOOST_TEST_MESSAGE( "A signature by an unknown key that the transaction does not register is rejected" );
+    {
+      signed_transaction t = make_transaction( posting_op( "alice" ) );
+      sign_pq( t, alice_pq, db->get_chain_id(), pack() );
+      require_failure( [&]{ push_transaction( t ); }, "Unknown post-quantum key" );
+    }
+
+    BOOST_TEST_MESSAGE( "First use: the transaction carries the 1312-byte key, applying it stores the key in state" );
+    auto first = push_signed( posting_op( "alice", "{\"n\":1}" ), { alice_pq } );
+    generate_block();
+    BOOST_REQUIRE( is_registered( alice_pq ) );
+    {
+      const auto& obj = db->get< pq_public_key_object, by_pq_commitment >( pq_key_commitment( alice_pq ) );
+      BOOST_REQUIRE( obj.key == fc::pq::mldsa44::public_key_from_seed( alice_pq ) );
+      BOOST_REQUIRE_EQUAL( obj.registered_in_block, db->head_block_num() );
+    }
+
+    BOOST_TEST_MESSAGE( "Later uses name the key by its 33-byte commitment only" );
+    auto later = push_signed( posting_op( "alice", "{\"n\":2}" ), { alice_pq } );
+    BOOST_REQUIRE( find_pq_key_registrations( later->get_transaction() ) == nullptr );
+    generate_block();
+    BOOST_REQUIRE( db->is_known_transaction( later->get_transaction_id() ) );
+    const size_t first_size = first->get_transaction_size();
+    const size_t later_size = later->get_transaction_size();
+    BOOST_TEST_MESSAGE( "  first use " + std::to_string( first_size ) + " bytes (weight " +
+      std::to_string( first->get_transaction_weight() ) + "), later uses " + std::to_string( later_size ) +
+      " bytes (weight " + std::to_string( later->get_transaction_weight() ) + ")" );
+    BOOST_REQUIRE_EQUAL( first_size - later_size, fc::pq::mldsa44::public_key_size + 3 ); // key, two variant tags, vector length
+    BOOST_REQUIRE( later->get_transaction_weight() < later_size / 2 );
+
+    BOOST_TEST_MESSAGE( "A registered key must sign the transaction that registers it (proof of possession)" );
+    {
+      signed_transaction t = make_transaction( posting_op( "alice", "{\"n\":3}" ) );
+      register_pq_key( t, pq_key( "mallory" ) );
+      sign_pq( t, alice_pq, db->get_chain_id(), pack() );
+      require_failure( [&]{ push_transaction( t ); }, "Registered post-quantum key does not sign" );
+    }
+
+    BOOST_TEST_MESSAGE( "The same key twice in one registration is invalid" );
+    {
+      signed_transaction t = make_transaction( posting_op( "alice", "{\"n\":4}" ) );
+      register_pq_key( t, alice_pq );
+      register_pq_key( t, alice_pq );
+      sign_pq( t, alice_pq, db->get_chain_id(), pack() );
+      require_failure( [&]{ push_transaction( t ); }, "Duplicate post-quantum key registration" );
+    }
+
+    BOOST_TEST_MESSAGE( "Registering a key that is already known is harmless (two first uses racing)" );
+    {
+      signed_transaction t = make_transaction( posting_op( "alice", "{\"n\":5}" ) );
+      register_pq_key( t, alice_pq );
+      sign_pq( t, alice_pq, db->get_chain_id(), pack() );
+      push_transaction( t );
+      generate_block();
+      const size_t registered_keys = db->get_index< pq_public_key_index, by_pq_commitment >().size();
+      BOOST_REQUIRE_EQUAL( registered_keys, 1u );
+    }
+
+    BOOST_TEST_MESSAGE( "A key registered by one account is usable by any account that puts it in an authority" );
+    set_posting( "bob", single_key_authority( pq_key_commitment( alice_pq ) ), bob_private_key );
+    generate_block();
+    auto bob_tx = push_signed( posting_op( "bob" ), { alice_pq } );
+    BOOST_REQUIRE( find_pq_key_registrations( bob_tx->get_transaction() ) == nullptr );
+    generate_block();
+
+    BOOST_TEST_MESSAGE( "A popped block takes its registrations with it" );
+    const auto carol_pq = pq_key( "carol" );
+    set_posting( "bob", single_key_authority( pq_key_commitment( carol_pq ) ), bob_private_key );
+    generate_block();
+    push_signed( posting_op( "bob", "{\"n\":6}" ), { carol_pq } );
+    generate_block();
+    BOOST_REQUIRE( is_registered( carol_pq ) );
+    db->pop_block();
+    BOOST_REQUIRE( !is_registered( carol_pq ) );
+    db->clear_pending();
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// default clean_database_fixture: starts at HF29, needed by the hand-made blocks below (no inject_hardfork history)
+struct pq_block_fixture : public clean_database_fixture
+{
+  pq_block_fixture() : clean_database_fixture( shared_file_size_big ) {}
+  virtual ~pq_block_fixture() {}
+
+  pack_type pack() const { return serialization_mode_controller::get_current_pack(); }
+
+  // a custom_json by account, signed by key, registering it, with TaPoS set so it can go into a hand-made block
+  signed_transaction pq_transaction( const std::string& account, const pq_private_key_type& key, const std::string& json )
+  {
+    custom_json_operation op;
+    op.required_posting_auths.insert( account );
+    op.id = "pq_test";
+    op.json = json;
+    signed_transaction tx;
+    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    tx.set_reference_block( db->head_block_id() );
+    tx.operations.push_back( op );
+    register_pq_key( tx, key );
+    sign_pq( tx, key, db->get_chain_id(), pack() );
+    return tx;
+  }
+
+  full_transaction_ptr full( const signed_transaction& tx )
+  {
+    return full_transaction_type::create_from_signed_transaction( tx, pack(), false );
+  }
+
+  // builds and signs a block on top of the head at the given slot
+  std::shared_ptr< full_block_type > make_block( uint32_t slot, const std::vector< full_transaction_ptr >& transactions,
+                                                 const block_header_extensions_type& extensions = block_header_extensions_type() )
+  {
+    block_header header;
+    header.previous = db->head_block_id();
+    header.timestamp = db->get_slot_time( slot );
+    header.witness = db->get_scheduled_witness( slot );
+    header.extensions = extensions;
+    return full_block_type::create_from_block_header_and_transactions( header, transactions, &init_account_priv_key );
+  }
+
+  const checksum_type* witness_root_of( const signed_block& block )
+  {
+    for( const auto& e : block.extensions )
+      if( e.which() == block_header_extensions::tag< pq_witness_root >::value )
+        return &e.get< pq_witness_root >().merkle_root;
+    return nullptr;
+  }
+};
+
+BOOST_FIXTURE_TEST_SUITE( pq_block_tests, pq_block_fixture )
+
+BOOST_AUTO_TEST_CASE( witness_root_and_weight )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice)(bob) );
+    generate_block();
+    BOOST_REQUIRE( db->has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) );
+    const auto alice_pq = pq_key( "alice" );
+    {
+      account_update2_operation op;
+      op.account = "alice";
+      op.posting = single_key_authority( pq_key_commitment( alice_pq ) );
+      push_transaction( op, alice_private_key );
+    }
+    generate_block();
+
+    BOOST_TEST_MESSAGE( "A block without post-quantum signatures has no witness root and weighs its size" );
+    {
+      auto head = get_chain_plugin().block_reader().get_block_by_number( db->head_block_num() );
+      BOOST_REQUIRE( witness_root_of( head->get_block() ) == nullptr );
+      BOOST_REQUIRE_EQUAL( head->get_block_weight(), head->get_uncompressed_block_size() );
+    }
+
+    BOOST_TEST_MESSAGE( "A produced block with a post-quantum transaction commits to its signatures separately" );
+    signed_transaction tx = pq_transaction( "alice", alice_pq, "{\"n\":1}" );
+    push_transaction( tx );
+    // and a plain transaction next to it
+    {
+      custom_json_operation op;
+      op.required_posting_auths.insert( "bob" );
+      op.id = "plain";
+      op.json = "{}";
+      push_transaction( op, bob_post_key );
+    }
+    generate_block();
+    auto block = get_chain_plugin().block_reader().get_block_by_number( db->head_block_num() );
+    const signed_block& b = block->get_block();
+    BOOST_REQUIRE_EQUAL( b.transactions.size(), 2u );
+    const checksum_type* root = witness_root_of( b );
+    BOOST_REQUIRE( root != nullptr );
+    BOOST_REQUIRE( *root == *full_block_type::compute_pq_witness_root( block->get_full_transactions() ) );
+    BOOST_REQUIRE( *root != b.transaction_merkle_root );
+    BOOST_REQUIRE( b.transaction_merkle_root == full_block_type::compute_merkle_root( block->get_full_transactions() ) );
+    db->validate_pq_witness_root( *block, 0 );
+
+    const uint32_t size = block->get_uncompressed_block_size();
+    const uint32_t weight = block->get_block_weight();
+    BOOST_TEST_MESSAGE( "  block size " + std::to_string( size ) + " bytes, weight " + std::to_string( weight ) );
+    BOOST_REQUIRE( weight < size );
+    BOOST_REQUIRE( size - weight > fc::pq::mldsa44::signature_size / 2 );
+
+    BOOST_TEST_MESSAGE( "Pruned: same id and transaction merkle root, no signatures, much smaller" );
+    auto pruned = block->create_with_pq_signatures_stripped();
+    BOOST_REQUIRE( pruned->get_block_id() == block->get_block_id() );
+    BOOST_REQUIRE( !block_has_pq_signatures( pruned->get_block() ) );
+    BOOST_REQUIRE( pruned->get_block().transaction_merkle_root == b.transaction_merkle_root );
+    BOOST_REQUIRE( full_block_type::compute_merkle_root( pruned->get_full_transactions() ) == b.transaction_merkle_root );
+    BOOST_REQUIRE( !full_block_type::compute_pq_witness_root( pruned->get_full_transactions() ) );
+    BOOST_REQUIRE( fc::raw::pack_to_vector( pruned->get_block() ) == fc::raw::pack_to_vector( strip_pq_signatures( b ) ) );
+    BOOST_TEST_MESSAGE( "  pruned size " + std::to_string( pruned->get_uncompressed_block_size() ) + " bytes" );
+    BOOST_REQUIRE_EQUAL( size - pruned->get_uncompressed_block_size(), block->get_full_transactions()[0]->get_pq_witness_size() );
+    // the key registration is not witness data: it survives pruning, so a replay rebuilds the registry
+    BOOST_REQUIRE( find_pq_key_registrations( pruned->get_block().transactions[0] ) != nullptr );
+    // all of the stripped block is permanent: it weighs its size
+    BOOST_REQUIRE_EQUAL( pruned->get_block_weight(), pruned->get_uncompressed_block_size() );
+
+    BOOST_TEST_MESSAGE( "A pruned block is refused with signature checks on, accepted without them (replay, checkpoint)" );
+    require_failure( [&]{ db->validate_pq_witness_root( *pruned, 0 ); }, "does not carry (pruned)" );
+    db->validate_pq_witness_root( *pruned, database::skip_transaction_signatures );
+
+    BOOST_TEST_MESSAGE( "Altered signatures keep the block id but break the witness root" );
+    {
+      signed_block altered = b;
+      pq_signatures_extension ext = *find_pq_signatures( altered.transactions[0] );
+      ext.signatures[0].get< mldsa44_signature >().signature.data[ 11 ] ^= 1;
+      replace_pq_signatures( altered.transactions[0], ext );
+      auto altered_block = full_block_type::create_from_signed_block( altered );
+      BOOST_REQUIRE( altered_block->get_block_id() == block->get_block_id() );
+      BOOST_REQUIRE( full_block_type::compute_merkle_root( altered_block->get_full_transactions() ) == b.transaction_merkle_root );
+      require_failure( [&]{ db->validate_pq_witness_root( *altered_block, database::skip_transaction_signatures ); },
+        "do not match its pq_witness_root" );
+    }
+
+    BOOST_TEST_MESSAGE( "Signatures without a witness root are refused" );
+    {
+      signed_block no_root = b;
+      no_root.extensions.clear();
+      auto no_root_block = full_block_type::create_from_signed_block( no_root );
+      require_failure( [&]{ db->validate_pq_witness_root( *no_root_block, database::skip_transaction_signatures ); },
+        "no pq_witness_root header extension" );
+    }
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( pruned_blocks_apply_without_signature_checks )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice) );
+    generate_block();
+    const auto alice_pq = pq_key( "alice" );
+    {
+      account_update2_operation op;
+      op.account = "alice";
+      op.posting = single_key_authority( pq_key_commitment( alice_pq ) );
+      push_transaction( op, alice_private_key );
+    }
+    generate_block();
+    db->clear_pending();
+
+    const signed_transaction tx = pq_transaction( "alice", alice_pq, "{\"pruned\":true}" );
+    const full_transaction_ptr full_tx = full( tx );
+    const checksum_type root = *full_block_type::compute_pq_witness_root( { full_tx } );
+    signed_transaction stripped = tx;
+    (transaction&)stripped = strip_pq_signatures( tx );
+    const full_transaction_ptr stripped_tx = full( stripped );
+    BOOST_REQUIRE( stripped_tx->get_transaction_id() == full_tx->get_transaction_id() );
+    BOOST_REQUIRE( stripped_tx->get_merkle_digest() == full_tx->get_merkle_digest() );
+
+    block_header_extensions_type with_root;
+    with_root.insert( block_header_extensions( pq_witness_root{ root } ) );
+
+    BOOST_TEST_MESSAGE( "A live node refuses a block whose post-quantum signatures were pruned" );
+    {
+      auto pruned = make_block( 1, { stripped_tx }, with_root );
+      require_failure( [&]{ push_block( pruned ); }, "does not carry (pruned)" );
+      BOOST_REQUIRE( !db->is_known_transaction( full_tx->get_transaction_id() ) );
+    }
+
+    BOOST_TEST_MESSAGE( "...a node applying it without signature checks (replay, below a checkpoint) accepts it" );
+    auto pruned = make_block( 2, { stripped_tx }, with_root );
+    push_block( pruned, database::skip_transaction_signatures ); // returns whether forks were switched
+    BOOST_REQUIRE( db->head_block_id() == pruned->get_block_id() );
+    BOOST_REQUIRE( db->is_known_transaction( full_tx->get_transaction_id() ) );
+
+    BOOST_TEST_MESSAGE( "...and rebuilds the key registry from the registrations the pruned block kept" );
+    BOOST_REQUIRE( db->find_pq_public_key( pq_key_commitment( alice_pq ) ).has_value() );
+
+    BOOST_TEST_MESSAGE( "Live blocks after it verify signatures by that key against the rebuilt registry" );
+    custom_json_operation op;
+    op.required_posting_auths.insert( "alice" );
+    op.id = "pq_test";
+    op.json = "{\"after\":true}";
+    signed_transaction next;
+    next.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    next.operations.push_back( op );
+    sign_pq( next, alice_pq, db->get_chain_id(), pack() );
+    push_transaction( next );
+    generate_block();
+    BOOST_REQUIRE( db->is_known_transaction( next.id( pack() ) ) );
+
+    BOOST_TEST_MESSAGE( "A block with a wrong witness root is refused even when its signatures are valid" );
+    {
+      signed_transaction t = pq_transaction( "alice", alice_pq, "{\"wrong_root\":true}" );
+      block_header_extensions_type bogus;
+      bogus.insert( block_header_extensions( pq_witness_root{ checksum_type::hash( std::string( "bogus" ) ) } ) );
+      require_failure( [&]{ push_block( make_block( 1, { full( t ) }, bogus ) ); }, "do not match its pq_witness_root" );
+    }
     validate_database();
   }
   FC_LOG_AND_RETHROW()

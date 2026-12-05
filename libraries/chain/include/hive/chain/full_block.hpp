@@ -5,6 +5,7 @@
 #include <hive/protocol/block.hpp>
 
 #include <atomic>
+#include <optional>
 #include <mutex>
 
 namespace hive { namespace chain {
@@ -128,6 +129,10 @@ class full_block_type
                                                                                       const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions,
                                                                                       const fc::ecc::private_key* signer);
 
+    /// This block with all post-quantum signatures dropped, as a node that prunes them stores it: same header, id and
+    /// transaction merkle root; the pq_witness_root extension stays but can no longer be checked.
+    std::shared_ptr<full_block_type> create_with_pq_signatures_stripped() const;
+
     void decode_block() const; // immediately decompresses & unpacks the block, called by the worker thread
     const signed_block& get_block() const;
     void decode_block_header() const;
@@ -145,6 +150,8 @@ class full_block_type
     void decompress_block() const;
     const uncompressed_block_data& get_uncompressed_block() const;
     uint32_t get_uncompressed_block_size() const;
+    /// size counted toward maximum_block_size: post-quantum signature bytes count 1/HIVE_PQ_WITNESS_SCALE_FACTOR
+    uint32_t get_block_weight() const;
 
     bool has_compressed_block_data() const;
     std::optional<uint8_t> get_best_available_zstd_compression_dictionary_number() const;
@@ -155,6 +162,8 @@ class full_block_type
 
     const std::vector<std::shared_ptr<full_transaction_type>>& get_full_transactions() const;
     static checksum_type compute_merkle_root(const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions);
+    /// merkle root over the full transactions (post-quantum signatures included); empty if none carries any
+    static std::optional<checksum_type> compute_pq_witness_root(const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions);
     void compute_merkle_root() const;
     const checksum_type& get_merkle_root() const;
 };

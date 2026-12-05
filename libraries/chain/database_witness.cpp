@@ -296,6 +296,13 @@ struct process_header_visitor
       //ABW: above assertion can't ever fire because flat_set<static_variant> naturally prevents duplicates
     _state_merkle_root = &stamp.merkle_root;
   }
+
+  void operator()( const hive::protocol::pq_witness_root& ) const
+  {
+    // checked against the block's transactions in database::validate_pq_witness_root()
+    FC_ASSERT( _db.has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ),
+      "Post-quantum witness root block extension is not allowed before hardfork ${hf}", ("hf", HIVE_HARDFORK_1_29) );
+  }
 };
 
 void database::process_header_extensions( const signed_block& next_block )

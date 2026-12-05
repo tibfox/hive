@@ -3,6 +3,7 @@
 #include <hive/chain/block_log_compression.hpp>
 #include <hive/protocol/merkle.hpp>
 #include <fc/bitutil.hpp>
+#include <algorithm>
 
 #include <fc/io/json.hpp>
 
@@ -120,6 +121,9 @@ full_block_type::~full_block_type()
   //full_block->compute_merkle_root_time = compute_end - compute_begin;
   //fc_ilog(fc::logger::get("worker_thread"), "merkle_root calculation took ${t}us", ( "t", full_block->compute_merkle_root_time ));
   new_block.transaction_merkle_root = *full_block->merkle_root;
+  // post-quantum signatures are not in the transaction merkle root; a block carrying any commits to them separately
+  if (std::optional<checksum_type> witness_root = compute_pq_witness_root(full_transactions))
+    new_block.extensions.insert(hive::protocol::block_header_extensions(hive::protocol::pq_witness_root{*witness_root}));
 
   // let's start generating the serialized version of the block:
   // first, compute the total size of all the serialized transactions
@@ -633,6 +637,49 @@ uint32_t full_block_type::get_uncompressed_block_size() const
                  [](const std::shared_ptr<full_transaction_type>& transaction) { return transaction->get_merkle_digest(); });
 
   return hive::protocol::calculate_merkle_root(std::move(ids));
+}
+
+/* static */ std::optional<checksum_type> full_block_type::compute_pq_witness_root(const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions)
+{
+  if (std::none_of(full_transactions.begin(), full_transactions.end(),
+                   [](const std::shared_ptr<full_transaction_type>& transaction) { return hive::protocol::has_pq_signatures(transaction->get_transaction()); }))
+    return std::optional<checksum_type>();
+  std::vector<digest_type> ids;
+  ids.reserve(full_transactions.size());
+  for (const std::shared_ptr<full_transaction_type>& transaction : full_transactions)
+    ids.push_back(transaction->get_witness_digest());
+  return hive::protocol::calculate_merkle_root(std::move(ids));
+}
+
+std::shared_ptr<full_block_type> full_block_type::create_with_pq_signatures_stripped() const
+{
+  const std::vector<std::shared_ptr<full_transaction_type>>& transactions = get_full_transactions();
+  const auto& raw = get_uncompressed_block();
+  const char* block_begin = raw.raw_bytes.get();
+  // header, witness signature and transaction count are kept byte for byte; transactions are written stripped.
+  // Transactions are the tail of the block. (Their own buffers are not always inside the block's: a block this node
+  // produced keeps the pending transactions' buffers, so the start is computed from sizes, not taken from pointers.)
+  size_t transactions_size = 0;
+  for (const std::shared_ptr<full_transaction_type>& transaction : transactions)
+    transactions_size += transaction->get_transaction_size();
+  FC_ASSERT(transactions_size <= raw.raw_size, "Malformed block");
+  std::vector<char> stripped(block_begin, block_begin + raw.raw_size - transactions_size);
+  for (const std::shared_ptr<full_transaction_type>& transaction : transactions)
+  {
+    const std::vector<char> bytes = transaction->get_serialized_transaction_without_pq_signatures();
+    stripped.insert(stripped.end(), bytes.begin(), bytes.end());
+  }
+  std::unique_ptr<char[]> stripped_bytes(new char[stripped.size()]);
+  memcpy(stripped_bytes.get(), stripped.data(), stripped.size());
+  return create_from_uncompressed_block_data(std::move(stripped_bytes), stripped.size(), get_block_id());
+}
+
+uint32_t full_block_type::get_block_weight() const
+{
+  size_t witness_size = 0;
+  for (const std::shared_ptr<full_transaction_type>& transaction : get_full_transactions())
+    witness_size += transaction->get_pq_witness_size();
+  return hive::protocol::pq_weight(get_uncompressed_block_size(), witness_size);
 }
 
 void full_block_type::compute_merkle_root() const

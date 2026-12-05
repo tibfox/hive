@@ -135,6 +135,9 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
   //included in uncorrected pack_size; in practice total_block_size will overshoot actual pack_size by 4 or 3 bytes, maybe
   //2 bytes if we ever allow blocks big enough to accomodate over 16k transactions (15 or more bits needed for size)
   size_t total_block_size = fc::raw::pack_size(pending_block_header) + 4;
+  size_t raw_block_size = total_block_size;
+  bool has_pq_witness_root = false;
+  const size_t pq_witness_root_extension_size = fc::raw::pack_size( hive::protocol::block_header_extensions( hive::protocol::pq_witness_root() ) );
   const auto& gpo = _db.get_dynamic_global_properties();
   uint64_t maximum_block_size = gpo.get_maximum_block_size();
 
@@ -189,10 +192,15 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
       continue;
     }
 
-    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_size();
+    // weight: post-quantum signature bytes count a quarter; the first transaction carrying them also adds the
+    // pq_witness_root header extension
+    const size_t witness_size = full_transaction->get_pq_witness_size();
+    const size_t witness_root_size = ( witness_size && !has_pq_witness_root ) ? pq_witness_root_extension_size : 0;
+    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_weight() + witness_root_size;
+    uint64_t new_raw_size = raw_block_size + full_transaction->get_transaction_size() + witness_root_size;
 
     // ignore transaction if it would make block too big
-    if( new_total_size >= maximum_block_size )
+    if( new_total_size >= maximum_block_size || new_raw_size > HIVE_MAX_BLOCK_SIZE )
     {
       ++unused_tx_count;
       continue;
@@ -211,6 +219,8 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
       _db._pending_tx_index.emplace( trx_id );
 
       total_block_size = new_total_size;
+      raw_block_size = new_raw_size;
+      has_pq_witness_root = has_pq_witness_root || witness_size;
       full_transactions.push_back(full_transaction);
     }
     catch( const fc::exception& e )
@@ -245,6 +255,9 @@ void block_producer::fill_block_with_transactions( const chain::account_name_typ
   //that saves time on undo sessions and transaction reapplications
 
   size_t total_block_size = fc::raw::pack_size( pending_block_header ) + 4;
+  size_t raw_block_size = total_block_size;
+  bool has_pq_witness_root = false;
+  const size_t pq_witness_root_extension_size = fc::raw::pack_size( hive::protocol::block_header_extensions( hive::protocol::pq_witness_root() ) );
   const auto& gpo = _db.get_dynamic_global_properties();
   uint64_t maximum_block_size = gpo.get_maximum_block_size();
 
@@ -258,13 +271,18 @@ void block_producer::fill_block_with_transactions( const chain::account_name_typ
       continue;
     }
 
-    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_size();
+    const size_t witness_size = full_transaction->get_pq_witness_size();
+    const size_t witness_root_size = ( witness_size && !has_pq_witness_root ) ? pq_witness_root_extension_size : 0;
+    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_weight() + witness_root_size;
+    uint64_t new_raw_size = raw_block_size + full_transaction->get_transaction_size() + witness_root_size;
 
     // stop the process if it would make block too big
-    if( new_total_size >= maximum_block_size )
+    if( new_total_size >= maximum_block_size || new_raw_size > HIVE_MAX_BLOCK_SIZE )
       break;
 
     total_block_size = new_total_size;
+    raw_block_size = new_raw_size;
+    has_pq_witness_root = has_pq_witness_root || witness_size;
     full_transactions.push_back( full_transaction );
   }
 }

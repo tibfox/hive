@@ -57,6 +57,7 @@ uint32_t starting_block_number = 1;
 fc::optional<uint32_t> blocks_to_compress;
 fc::optional<fc::path> raw_block_output_path;
 bool benchmark_decompression = false;
+uint32_t strip_pq_signatures_below = 0; // blocks with a lower number lose their post-quantum signatures
 
 std::mutex queue_mutex;
 std::condition_variable queue_condition_variable;
@@ -324,6 +325,20 @@ void fill_pending_queue(const fc::path &input_path, const bool read_only, uint32
     uncompressed_block->uncompressed_block_size = std::get<1>(raw_block_data);
     uncompressed_block->uncompressed_block_data = std::get<0>(std::move(raw_block_data));
 
+    if (current_block_number < strip_pq_signatures_below)
+    {
+      // prune post-quantum signatures: the block keeps its header, id and transaction merkle root, so it still
+      // replays (signatures of old blocks are not re-checked); only its pq_witness_root can no longer be verified
+      std::shared_ptr<hive::chain::full_block_type> full_block = hive::chain::full_block_type::create_from_uncompressed_block_data(
+        std::move(uncompressed_block->uncompressed_block_data), uncompressed_block->uncompressed_block_size);
+      if (hive::protocol::block_has_pq_signatures(full_block->get_block()))
+        full_block = full_block->create_with_pq_signatures_stripped();
+      const auto& raw = full_block->get_uncompressed_block();
+      uncompressed_block->uncompressed_block_size = raw.raw_size;
+      uncompressed_block->uncompressed_block_data.reset(new char[raw.raw_size]);
+      memcpy(uncompressed_block->uncompressed_block_data.get(), raw.raw_bytes.get(), raw.raw_size);
+    }
+
     if (raw_block_output_path)
     {
       std::string first_subdir_name = std::to_string(current_block_number / 1000000 * 1000000);
@@ -447,6 +462,7 @@ int main(int argc, char** argv)
     options.add_options()("block-count,n", boost::program_options::value<uint32_t>(), "Stop after this many blocks");
     options.add_options()("use-compressed-even-when-larger", boost::program_options::bool_switch()->default_value(true), "Store the compressed version of the blocks, even when larger than the uncompressed version");
 
+    options.add_options()("strip-pq-signatures-below", boost::program_options::value<uint32_t>()->default_value(0), "Drop post-quantum signatures from blocks with a lower number (prunes witness data; the result replays, but cannot serve those signatures to peers)");
     options.add_options()("help,h", "Print usage instructions");
 
     boost::program_options::variables_map options_map;
@@ -458,6 +474,7 @@ int main(int argc, char** argv)
     ilog("Compressing using zstd level ${zstd_level}", (zstd_level));
 
     benchmark_decompression = options_map.count("benchmark-decompression") > 0;
+    strip_pq_signatures_below = options_map["strip-pq-signatures-below"].as<uint32_t>();
 
     unsigned jobs = options_map["jobs"].as<int>();
 

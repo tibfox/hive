@@ -31,8 +31,10 @@ namespace hive { namespace protocol {
 #include <fc/reflect/reflect.hpp>
 
 #include <fc/log/logger.hpp>
+#include <fc/crypto/pq_dsa.hpp>
 
 #include <atomic>
+#include <optional>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -345,6 +347,16 @@ namespace chain {
       void reset_singleton_cache();
 
       const state_stamp_data_object&         get_state_stamp_data()const;
+
+      /// post-quantum key registry (PROTOTYPE, see hive/protocol/pq_signatures.hpp and database_pq.cpp)
+      std::optional< fc::pq::mldsa44::public_key_data > find_pq_public_key( const hive::protocol::public_key_type& commitment )const;
+      /// stores the keys trx registers (pq_key_registration_extension); applied regardless of skip flags
+      void register_pq_public_keys( const signed_transaction& trx );
+      /// checks the post-quantum signatures of a transaction that name registered keys, adds their commitments
+      void verify_registered_pq_signatures( const full_transaction_type& full_transaction,
+                                            flat_set< hive::protocol::public_key_type >& signature_keys )const;
+      /// checks the pq_witness_root header extension against the block's post-quantum signatures
+      void validate_pq_witness_root( const full_block_type& full_block, uint32_t skip )const;
 
     private:
 

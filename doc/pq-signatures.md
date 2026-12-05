@@ -16,10 +16,12 @@ Hive also has an advantage most chains lack: **accounts are names, not keys.** B
 This proposal adds post-quantum signatures in a way that changes as little as possible:
 
 - A post-quantum key appears in authorities as a **33-byte key commitment** inside an ordinary `public_key_type`. Authorities, operations, the binary and JSON formats, and every API that lists keys keep working unchanged.
-- A transaction carries post-quantum `(public key, signature)` pairs in a **transaction extension that is excluded from the transaction id and signing digest** (the same idea as Bitcoin's segwit).
-- Each valid pair adds its key commitment to the set of signature keys next to the keys recovered from secp256k1 signatures. **Authority evaluation is untouched**, so multisig, hybrid (ECDSA + post-quantum) and account authorities all work as they are.
+- A transaction carries post-quantum `(key commitment, signature)` pairs in a **witness extension that is excluded from the transaction id, the signing digest and the block's transaction merkle root** (Bitcoin's segwit idea, taken all the way). A separate `pq_witness_root` in the block header commits to the signatures, so **nodes can prune them from old blocks and every block still verifies against its header**.
+- The 1,312-byte public key travels **once**: the first transaction a key signs registers it in chain state, later ones name it by its 33-byte commitment.
+- Signature bytes count **a quarter** toward the block size limit, the transaction size limit and RC (block "weight").
+- Each valid signature adds its key commitment to the set of signature keys next to the keys recovered from secp256k1 signatures. **Authority evaluation is untouched**, so multisig, hybrid (ECDSA + post-quantum) and account authorities all work as they are.
 
-The prototype implements phase 1 in about 460 lines of new hived and fc code (plus ~400 lines of tests) and the vendored `mldsa-native` library, whose C code is machine-checked with CBMC. Its unit tests run on a testnet chain (section 11).
+With all of that, **permanent chain growth stays at today's level** even if every transaction is post-quantum signed (section 6.1). The prototype implements phase 1 in hived and fc plus the vendored `mldsa-native` library, whose C code is machine-checked with CBMC. Its unit tests run on a testnet chain (section 11).
 
 ## 2. Motivation and timing
 
@@ -66,7 +68,7 @@ commitment = tag || SHA-256( tag || public_key )        tag = 0x10 for ML-DSA-44
 - Compressed secp256k1 keys always start with `0x02` or `0x03`, so the tag byte can never collide with a real key. The all-zero "null key" is not a commitment either.
 - The text form is the normal `STM` + base58 + RIPEMD-160 checksum, so every tool that stores or displays keys keeps working. Because of the tag byte, commitments look different from real keys even as text: `STMYx6RqjoBr5XTgTsRqWhSTgMnhefo9cKnNgrWVJ5xhhix8pwiPU` (from the tests) versus the usual `STM5`...`STM8`. Wallets recognise commitments by decoding byte 0.
 - **Existing nodes already accept commitments in authorities**: `public_key_type` stores 33 bytes without checking that they are a curve point. An account can therefore register its post-quantum key *today*, with no hardfork. It stays inert until phase 1 activates, because nobody can produce a signature for it before then (tested, section 11).
-- The 1,312-byte public key is not stored in chain state; transactions carry it (section 5.3). See section 10 for a key registry that would trade state for smaller transactions.
+- The 1,312-byte public key itself lives in a **key registry** in chain state (section 5.3), filled by the first transaction the key signs.
 
 ### 5.2 Signing payload
 
@@ -76,12 +78,12 @@ Signers sign exactly what they sign today:
 sig_digest = SHA-256( chain_id || pack( transaction without its pq_signatures extension ) )
 ```
 
-The transaction `id` and `digest` likewise exclude the post-quantum signatures extension. Consequences:
+The transaction `id`, `digest` and the leaf of the block's transaction merkle root likewise exclude the post-quantum signatures extension. Key registrations (section 5.3) are ordinary signed data. Consequences:
 
-- For every transaction without post-quantum signatures the bytes hashed are exactly today's bytes. No existing id or digest changes.
+- For every transaction without post-quantum signatures the bytes hashed are exactly today's bytes. No existing id, digest or merkle root changes.
 - ECDSA and post-quantum signers sign the same digest, in any order.
 - The id does not depend on signatures: no signature malleability can change an id (ML-DSA is strongly unforgeable anyway), and a signer cannot get a "new" id for the same content by signing twice.
-- The block's transaction merkle root still hashes the *whole* signed transaction, so blocks commit to the post-quantum signatures.
+- Blocks commit to post-quantum signatures through the `pq_witness_root` header extension (section 5.4), not through the transaction merkle root. That is what makes them prunable.
 
 hived computes ids and digests from the raw serialized bytes for speed. Extensions are the last field of a transaction and contain no assets, so the chain rebuilds the stripped bytes by copying everything before the extensions and re-packing only the remaining extensions. This needs neither the pack type (legacy or HF26) nor any lock, and only runs for transactions that carry post-quantum signatures.
 
@@ -90,27 +92,68 @@ hived computes ids and digests from the raw serialized bytes for speed. Extensio
 `transaction::extensions` changes type from `flat_set<future_extensions>` (which only had `void_t`) to:
 
 ```cpp
-struct mldsa44_signature        { fc::array<char,1312> public_key; fc::array<char,2420> signature; };
-typedef static_variant< mldsa44_signature >              pq_signature;          // more schemes later
-struct pq_signatures_extension  { vector< pq_signature > signatures; };
-typedef static_variant< void_t, pq_signatures_extension > transaction_extension;
-typedef flat_set< transaction_extension >                 transaction_extensions_type;
+struct mldsa44_signature   { public_key_type key; fc::array<char,2420> signature; };   // key = commitment
+typedef static_variant< mldsa44_signature >  pq_signature;                             // more schemes later
+struct pq_signatures_extension        { vector< pq_signature > signatures; };          // witness: prunable
+struct mldsa44_public_key  { fc::array<char,1312> key; };
+typedef static_variant< mldsa44_public_key > pq_public_key;
+struct pq_key_registration_extension  { vector< pq_public_key > keys; };              // signed, permanent
+typedef static_variant< void_t, pq_signatures_extension, pq_key_registration_extension > transaction_extension;
+typedef flat_set< transaction_extension >    transaction_extensions_type;
 ```
 
-The binary layout of every existing transaction is unchanged (tag 0 is still `void_t`). A single-signer post-quantum transaction adds 3,735 bytes: 3,732 for the pair plus 3 tag and length bytes. It drops the 65-byte ECDSA signature when the post-quantum key alone satisfies the authority.
+And one block header extension:
+
+```cpp
+struct pq_witness_root { checksum_type merkle_root; };   // merkle root over hashes of the WHOLE transactions
+```
+
+The binary layout of every existing transaction and block is unchanged (tag 0 is still `void_t`).
+
+Sizes for one signer:
+
+| | Bytes | Kind |
+|---|---|---|
+| signature entry (`key` commitment + ML-DSA-44 signature + tags) | 2,456 | witness, prunable, counts 614 |
+| key registration, first use of a key only | 1,315 | permanent, signed |
+| ECDSA signature no longer needed (post-quantum-only authority) | -65 | |
+
+The **key registry** (`pq_public_key_object`: commitment, 1,312-byte key, block number) is consensus state. Registrations are never pruned, so a replay from a block log without signatures rebuilds it. Registering a key that is already known is allowed and changes nothing (two first uses racing). Keys are never removed, since authorities may refer to them for years.
 
 ### 5.4 Verification rules
 
 After the activation hardfork:
 
-1. If present, the extension holds 1 to 16 signatures (`HIVE_PQ_MAX_SIGNATURES_PER_TRANSACTION`; a transaction is at most 64 KiB anyway).
-2. Each `(public_key, signature)` must verify under FIPS 204 ML-DSA.Verify (pure mode) over `sig_digest`, with the context string `"hive-transaction-v1"`. The context binds the signature to Hive transactions, so a key used elsewhere cannot have its signatures replayed here, or the other way round.
-3. Each verified pair adds `commitment(public_key)` to the transaction's set of signature keys. A key already in the set is a duplicate signature (`tx_duplicate_sig`), as with ECDSA.
-4. Authorities are evaluated exactly as today, against the combined set. Redundant post-quantum signatures follow the HF28 redundant-signature rule, like redundant ECDSA signatures.
-5. Before the hardfork, any transaction carrying the extension is rejected, whatever the node's skip flags.
-6. The pending-transaction signature cap counts post-quantum signatures too.
+Transactions, after the activation hardfork:
 
-### 5.5 Authorities: what users can do
+1. If present, each extension holds 1 to 16 entries (`HIVE_PQ_MAX_SIGNATURES_PER_TRANSACTION`). A registration lists each key once.
+2. A signature's key comes from the transaction's own registration, or else from the registry. An unknown key is an error ("register it by including it in the transaction").
+3. Each signature must verify under FIPS 204 ML-DSA.Verify (pure mode) over `sig_digest`, with the context string `"hive-transaction-v1"`. The context binds the signature to Hive transactions, so a key used elsewhere cannot have its signatures replayed here, or the other way round.
+4. Every key a transaction registers must also sign it (proof of possession; nobody fills state with keys they do not hold).
+5. Each verified signature adds the key commitment to the transaction's set of signature keys. A key already in the set is a duplicate signature (`tx_duplicate_sig`), as with ECDSA.
+6. Authorities are evaluated exactly as today, against the combined set. Redundant post-quantum signatures follow the HF28 redundant-signature rule, like redundant ECDSA signatures.
+7. Before the hardfork, any transaction carrying either extension is rejected, whatever the node's skip flags.
+8. The pending-transaction signature cap counts post-quantum signatures too.
+9. Signatures by keys registered in the same transaction are checked in the worker threads with the ECDSA recovery; signatures by registered keys need state and are checked on the main thread just before the authority check.
+
+Blocks:
+
+1. The transaction merkle root is built from transactions **without** their post-quantum signatures.
+2. A block carrying any post-quantum signature must have a `pq_witness_root` equal to the merkle root over the hashes of its whole transactions. A block without them must not have one, except:
+3. A block that has a `pq_witness_root` but no post-quantum signatures had its signatures pruned. It is accepted only when signatures are not checked anyway (replay, sync below a checkpoint) and refused live.
+4. **Weight** = serialized size - witness bytes + witness bytes / 4. `maximum_block_size` (voted by witnesses), the transaction size limit and RC history bytes use weight. The raw size keeps the 2 MiB hard cap (`HIVE_MAX_BLOCK_SIZE`). Weight equals size for everything without post-quantum signatures, so nothing changes for existing blocks.
+5. A witness root mismatch means the signatures were altered in transit (the header, the id and the merkle root do not cover them). Nodes must treat that as a corrupt copy, not as an invalid block id, and may fetch the block again from another peer (open question 7).
+
+### 5.5 Pruning
+
+Nodes keep post-quantum signatures as long as they need them to serve peers and APIs, then drop them:
+
+- A pruned block keeps its header, block id, transaction merkle root and key registrations; only the `pq_signatures_extension` of each transaction goes. It replays exactly like today, because a replay does not re-check signatures of old blocks (`chain_plugin` passes `skip_transaction_signatures` on replay and below checkpoints).
+- **Archive nodes** keep everything, so anyone can still check every historical signature.
+- Prototype: `compress_block_log --strip-pq-signatures-below N` writes a copy of a block log with signatures dropped from blocks below N. A rolling window inside hived (keep the last N days, serve full blocks within it, stripped ones beyond) is the next step (section 7).
+- HAF and hivemind do not need signatures at all and can store stripped transactions from the start.
+
+### 5.6 Authorities: what users can do
 
 | Goal | Authority |
 |---|---|
@@ -121,7 +164,7 @@ After the activation hardfork:
 
 The "both keys" form matters for exchanges and other high-value accounts: an attacker then needs to break *both* schemes.
 
-### 5.6 Key derivation for wallets (not consensus, but should be standard)
+### 5.7 Key derivation for wallets (not consensus, but should be standard)
 
 The prototype includes two derivations so all wallets produce the same keys:
 
@@ -134,20 +177,33 @@ The ML-DSA private key is the 32-byte FIPS 204 seed, the same size as a secp256k
 
 ### 6.1 Size and throughput (the real cost)
 
-Measured mainnet load, 28 Nov to 5 Dec 2026: about 520,000 transactions per day, **17 to 18 per block on average, peaks of about 250 per block**. The witness-set `maximum_block_size` is **65,536 bytes**; the protocol cap `HIVE_MAX_BLOCK_SIZE` is 2 MiB.
+Measured mainnet load, 28 Nov to 5 Dec 2026: about 520,000 transactions per day, **17 to 18 per block on average, peaks of about 250 per block**. A sample of 1,200 recent blocks: 99.9% of transactions carry exactly one signature, votes and `custom_json` are 97% of operations, ~4,900 distinct accounts sign per hour and the top 20 sign 31% of operations (the same keys sign over and over, which is what the registry exploits). The witness-set `maximum_block_size` is **65,536 bytes**; the protocol cap `HIVE_MAX_BLOCK_SIZE` is 2 MiB. Today the chain grows by **~190 MB/day**, of which ~34 MB are ECDSA signatures.
 
-| If every transaction used | Extra per tx | Average block | Peak block (250 tx) | Extra chain growth |
+Assuming **every** transaction is post-quantum signed by one signer:
+
+| Design | Per tx on the wire | Permanent growth | Prunable window (14 days) | vs today, permanent |
 |---|---|---|---|---|
-| ML-DSA-44, key in every tx | ~3.67 KB | ~70 KB (over today's 64 KiB limit) | ~0.95 MB | ~1.9 GB/day, ~0.7 TB/year |
-| FN-DSA-512, key in every tx | ~1.5 KB | ~31 KB | ~0.4 MB | ~0.8 GB/day |
-| ML-DSA-44 with a key registry (sig only) | ~2.36 KB | ~46 KB | ~0.6 MB | ~1.2 GB/day |
-| FN-DSA-512 with a key registry | ~0.6 KB | ~15 KB | ~0.15 MB | ~0.3 GB/day |
+| Today (ECDSA) | 65 B signature | ~190 MB/day | | 1x |
+| ML-DSA-44, key in every tx (first prototype) | +3.67 KB | ~2.1 GB/day | | 11x |
+| ML-DSA-44 + registry, no pruning | +2.39 KB | ~1.4 GB/day | | 7x |
+| **ML-DSA-44 + registry + pruning (this proposal)** | **+2.39 KB** | **~160 MB/day + 1.3 KB once per key** | **~18 GB** | **≤ 1x** |
+| FN-DSA-512 + registry + pruning (after FIPS 206) | +0.64 KB | ~160 MB/day | ~5 GB | ≤ 1x |
+| SQIsign-class scheme (research, not standardised) | +0.12 KB | ~250 MB/day even unpruned | | 1.3x |
 
-Signatures are random-looking and do not compress, so block log compression will not help. Consequences:
+Permanent growth drops slightly *below* today's, because post-quantum-only transactions no longer store the 65-byte ECDSA signature. Key registrations add 1.3 KB once per key: a migration of 100,000 active keys adds ~130 MB once, and about the same to state.
 
-- **Witnesses must raise `maximum_block_size`** well before a large share of traffic is post-quantum signed. This is an existing witness parameter, so no code change is needed, but it is a governance step.
-- **RC prices transaction size**, so a post-quantum signed vote would cost roughly 15 to 30 times more RC than today unless signature bytes get their own, cheaper RC price. Proposal: price the post-quantum extension at a separate rate (part of phase 1 before mainnet; not in the prototype).
-- **Storage for nodes and HAF**: see the growth column. Because the extension is outside the transaction id, nodes could later drop post-quantum signatures from irreversible blocks (signature pruning), keeping only what the merkle root needs. That is an optional node feature, not consensus.
+Block size and RC, with weight (section 5.4):
+
+| | Average block (17 tx) | Peak block (250 tx) |
+|---|---|---|
+| Today | ~6 KB | ~64 KB (at the limit) |
+| ML-DSA-44 + registry, raw bytes | ~47 KB | ~660 KB |
+| ML-DSA-44 + registry, **weight** | **~16 KB** | **~200 KB** |
+
+- **Witnesses raise `maximum_block_size` about 3 to 4x** (to ~256 KiB) for peaks of fully post-quantum traffic, instead of ~15x without weight. Average blocks stay far below today's limit. Raw blocks stay far below the 2 MiB hard cap.
+- **RC**: history bytes are charged on weight, so a post-quantum signed vote costs about 4x today's history RC instead of ~15x; execution and state RC are unchanged. Open: an RC state price for the 1.3 KB registration (question 3).
+- **Network**: every transaction still travels with its signature, ~1.3 GB/day (~15 KB/s) at full adoption. Fine for nodes, worth watching for light clients.
+- Signatures are random-looking and do not compress, so block log compression does not help with them; pruning does.
 
 ### 6.2 CPU
 
@@ -158,11 +214,16 @@ ML-DSA-44 verification (~68 µs portable C) costs about the same as secp256k1 pu
 | Area | Status |
 |---|---|
 | fc: ML-DSA-44 wrapper (`fc/crypto/pq_dsa.hpp`), vendored mldsa-native v2.1.0, deterministic signing, key wiping | done |
-| protocol: key commitments, extension types, stripped digests, verification, `sign_pq`, key derivation | done |
+| protocol: key commitments, extension types, stripped digests, verification, `sign_pq`, `register_pq_key`, key derivation | done |
 | chain: raw-byte digest path, signature keys in the worker-thread cache, pending signature cap, hardfork gate | done |
-| unit tests (`pq_signature_tests`, 6 cases) | done, see section 11 |
+| storage: witness merkle root + `pq_witness_root` header extension, pruned-block rule, block producer | done |
+| storage: key registry (`pq_public_key_object`), registry-backed verification on the main thread, undo | done |
+| storage: weight for `maximum_block_size`, transaction size limit, block production, RC history bytes | done |
+| storage: `compress_block_log --strip-pq-signatures-below N` (offline pruning) | done |
+| storage: rolling-window pruning inside hived, serving full blocks within the window | todo |
+| unit tests (`pq_signature_tests` 7 cases, `pq_block_tests` 2 cases) | done, see section 11 |
 | cli_wallet / beekeeper signing with post-quantum keys | todo |
-| RC: separate price for signature bytes | todo (design decision) |
+| RC: state price for key registrations | todo (design decision) |
 | JSON schema / wax / HAF / hivemind handling of the new extension | todo |
 | Python test-tools (testnet functional tests) | todo |
 | FN-DSA as a second scheme | after FIPS 206 is final |
@@ -204,12 +265,13 @@ Post-quantum transaction signatures accepted. Wallets (Keychain, HiveSigner, Hiv
 
 ## 10. Open questions
 
-1. **Key registry?** Carrying the 1,312-byte public key in every transaction costs ~35% of the overhead. Alternative: a transaction that sets an authority (or the first use of a key) stores the public key in state, and later transactions carry only `(commitment, signature)`. That means less chain growth but about 1.3 KB of state per key.
+1. **Pruning window**: how many days of signatures must a full node keep (and serve) so that peers can still sync fully verified? Proposal: 14 days by default, matching how far behind a node can fall before it needs a snapshot or checkpoint anyway.
 2. **Falcon now or later?** FN-DSA halves the size again but FIPS 206 is still a draft and safe signing needs constant-time floating point. Proposal: ML-DSA-44 in phase 1, FN-DSA added when final.
-3. **RC pricing of signature bytes**: what discount, and should it decline after the sunset?
+3. **RC for registrations and the weight factor**: the prototype charges weight as history bytes; a registration should also pay state RC for its ~1.3 KB. Is a factor of 4 right, or should witnesses be able to vote it?
 4. **Dormant accounts at the sunset**: freeze forever, or allow a password-proof rescue indefinitely? What about accounts with balances but random keys?
 5. **Sunset date**: tie it to NIST's 2035 "disallowed" date, or to an observed quantum milestone?
-6. **Hardware wallets**: Ledger-class devices have little RAM and the ML-DSA-44 expanded secret key alone is 2.5 KB. Signing on such devices needs memory-optimised implementations and vendor work; this needs checking with Ledger app maintainers.
+7. **Witness malleation**: since the block id does not cover post-quantum signatures, a peer can corrupt them in transit. hived must not remember such a block as invalid (the prototype gives the failure a distinct message; the p2p layer still needs to treat it as "bad copy, refetch").
+8. **Hardware wallets**: Ledger-class devices have little RAM and the ML-DSA-44 expanded secret key alone is 2.5 KB. Signing on such devices needs memory-optimised implementations and vendor work; this needs checking with Ledger app maintainers.
 
 ## 11. Prototype: how to build and test
 
@@ -218,11 +280,14 @@ See `README.md` for the exact commands. Unit tests added in `tests/unit/tests/pq
 | Test | What it proves |
 |---|---|
 | `mldsa44_primitives` | deterministic keys and signatures; tampered message, signature, key or context all fail; commitments are tagged, distinct and round-trip through text and JSON; derived keys are deterministic and domain separated |
-| `digests_exclude_pq_signatures` | for both legacy and HF26 packing: digest, id and sig_digest do not change when post-quantum signatures are added, the merkle digest does; the protocol path and the chain's raw-byte path agree; ECDSA and post-quantum keys are recovered together |
+| `digests_exclude_pq_signatures` | for both legacy and HF26 packing: registrations change the digest, signatures do not change digest, id, sig_digest or merkle digest, only the witness digest; the protocol path and the chain's raw-byte path agree, also for stripping and weight; ECDSA and post-quantum keys are recovered together |
 | `commitments_can_be_registered_before_the_hardfork` | phase 0 works on today's rules; post-quantum transactions are rejected before the hardfork even when an ECDSA signature would suffice; the pre-registered key signs alone after it |
 | `pq_only_posting_authority` | a post-quantum-only posting authority works end to end through block production; the old ECDSA key, a foreign post-quantum key, a modified transaction, another chain id and a corrupted signature are all rejected |
 | `hybrid_active_authority` | a threshold-2 ECDSA + post-quantum active authority rejects either key alone and accepts both; the transfer is applied |
 | `pq_signature_limits` | duplicate keys, an empty extension and more than 16 signatures are rejected; a redundant post-quantum signature is tolerated like a redundant ECDSA one |
+| `key_registry` | unknown keys are refused; the first use stores the key, later uses are 1,315 bytes smaller; registered keys must sign; duplicate registrations are invalid, re-registering is harmless; another account can use a registered key; popping a block removes its registrations |
+| `pq_block_tests/witness_root_and_weight` | produced blocks carry a correct `pq_witness_root` and weigh less than their size; a pruned copy keeps id, merkle root and registrations; pruned blocks pass only without signature checks; altered signatures and a missing root are caught |
+| `pq_block_tests/pruned_blocks_apply_without_signature_checks` | a live node refuses a pruned block, a node without signature checks applies it and rebuilds the registry, later live signatures verify against it; a wrong witness root is refused |
 
 Results of the last run are in `README.md`.
 

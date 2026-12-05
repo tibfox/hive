@@ -12,6 +12,18 @@ namespace hive { namespace protocol {
 
 digest_type signed_transaction::merkle_digest( hive::protocol::pack_type pack )const
 {
+  // leaf of the block's transaction merkle root: post-quantum signatures are witness data (see pq_signatures.hpp)
+  if( has_pq_signatures( *this ) )
+  {
+    signed_transaction stripped( *this );
+    (transaction&)stripped = strip_pq_signatures( *this );
+    return stripped.witness_digest( pack );
+  }
+  return witness_digest( pack );
+}
+
+digest_type signed_transaction::witness_digest( hive::protocol::pack_type pack )const
+{
   hive::protocol::serialization_mode_controller::pack_guard guard( pack );
   digest_type::encoder enc;
   fc::raw::pack( enc, *this );

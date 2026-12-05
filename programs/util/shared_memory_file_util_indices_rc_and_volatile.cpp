@@ -4,6 +4,7 @@
 
 #include <hive/chain/rc/rc_objects_multiindex.hpp>
 #include <hive/chain/detail/state/state_stamp_data_object_multiindex.hpp>
+#include <hive/chain/detail/state/pq_public_key_object_multiindex.hpp>
 #include <hive/chain/external_storage/comment_rocksdb_objects_multiindex.hpp>
 
 namespace shared_memory_file_util
@@ -17,6 +18,7 @@ namespace shared_memory_file_util
     save(add_index_to_db<hive::chain::rc_expired_delegation_index>(db, read_types));
     save(add_index_to_db<hive::chain::rc_usage_bucket_index>(db, read_types));
     save(add_index_to_db<hive::chain::state_stamp_data_index>(db, read_types));
+    save(add_index_to_db<hive::chain::pq_public_key_index>(db, read_types));
     save(add_index_to_db<hive::chain::volatile_comment_index>(db, read_types));
   }
 }

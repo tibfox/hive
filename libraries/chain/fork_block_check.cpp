@@ -395,7 +395,10 @@ uint32_t maximum_block_size_for( const full_block_type& block, const fork_point&
 /// Whether @p block is larger than the maximum block size taken as in force for it (see maximum_block_size_for())
 bool is_too_large( const full_block_type& block, const fork_point& at )
 {
-  return block.get_uncompressed_block_size() > maximum_block_size_for( block, at );
+  // the limit applies to the weight (post-quantum signature bytes count a quarter), which is never above the size,
+  // so the transactions are only looked at for a block whose raw size is over the limit
+  const uint32_t limit = maximum_block_size_for( block, at );
+  return block.get_uncompressed_block_size() > limit && block.get_block_weight() > limit;
 }
 
 /// How the transactions of a block of a branch are read (see fork_block_checker::check())

@@ -98,7 +98,10 @@ namespace hive { namespace protocol {
     flat_set<public_key_type> get_signature_keys( const chain_id_type& chain_id, hive::protocol::pack_type pack )const;
 
     vector<signature_type> signatures;
+    /// leaf of the block's transaction merkle root: the whole signed transaction except post-quantum signatures
     digest_type merkle_digest(hive::protocol::pack_type pack)const;
+    /// hash of the whole signed transaction, post-quantum signatures included (leaf of the block's pq_witness_root)
+    digest_type witness_digest(hive::protocol::pack_type pack)const;
 
     void clear() { operations.clear(); signatures.clear(); }
   };

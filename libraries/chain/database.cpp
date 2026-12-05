@@ -667,7 +667,8 @@ void database::process_non_fast_confirm_transaction( const std::shared_ptr<full_
     FC_ASSERT( not is_fast_confirm_transaction(full_transaction),
                "Use chain_plugin::push_transaction for transaction ${trx}", (trx) );
 
-    size_t trx_size = full_transaction->get_transaction_size();
+    // post-quantum signature bytes count a quarter (equal to the size for every other transaction)
+    size_t trx_size = full_transaction->get_transaction_weight();
     //ABW: why is that limit related to block size and not HIVE_MAX_TRANSACTION_SIZE?
     //DLN: the block size is dynamically voted by witnesses, so this code ensures that the transaction
     //can fit into the currently voted block size.
@@ -2517,6 +2518,9 @@ void database::_apply_block( const std::shared_ptr<full_block_type>& full_block,
       }
     }
 
+    // post-quantum signatures are outside the transaction merkle root, committed to by the pq_witness_root extension
+    validate_pq_witness_root( *full_block, skip );
+
     benchmark.stop( merkle_check_counter );
   }
 
@@ -2524,8 +2528,12 @@ void database::_apply_block( const std::shared_ptr<full_block_type>& full_block,
 
   const auto& gprops = get_dynamic_global_properties();
   uint32_t block_size = full_block->get_uncompressed_block().raw_size;
+  // the voted limit applies to the block weight: post-quantum signature bytes count 1/HIVE_PQ_WITNESS_SCALE_FACTOR
+  // (blocks without them weigh exactly their size); the raw size keeps the hard cap every buffer is sized for
+  uint32_t block_weight = full_block->get_block_weight();
+  FC_ASSERT(block_size <= HIVE_MAX_BLOCK_SIZE, "Block size is larger than the hard limit", (block_num)(block_size)("max",HIVE_MAX_BLOCK_SIZE));
   if( has_hardfork( HIVE_HARDFORK_0_12 ) ) // block 1798604 was twice the allowed max due to megasized comment
-    FC_ASSERT(block_size <= gprops.get_maximum_block_size(), "Block size is larger than voted on block size", (block_num)(block_size)("max",gprops.get_maximum_block_size()));
+    FC_ASSERT(block_weight <= gprops.get_maximum_block_size(), "Block size is larger than voted on block size", (block_num)(block_size)(block_weight)("max",gprops.get_maximum_block_size()));
 
   if( block_size < HIVE_MIN_BLOCK_SIZE )
     elog("Block size is too small", (block_num)(block_size)("min", HIVE_MIN_BLOCK_SIZE));
@@ -2782,7 +2790,8 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
   const signed_transaction& trx = full_transaction->get_transaction();
 
   // post-quantum signatures are consensus-rejected until their hardfork, whatever the skip flags
-  FC_ASSERT( has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) || !hive::protocol::has_pq_signatures( trx ),
+  FC_ASSERT( has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) ||
+             ( !hive::protocol::has_pq_signatures( trx ) && hive::protocol::find_pq_key_registrations( trx ) == nullptr ),
              "Post-quantum signatures are not allowed before hardfork ${hf}", ("hf", HIVE_HARDFORK_1_29) );
 
   //Skip all manner of expiration and TaPoS checking if we're on block 1; It's impossible that the transaction is
@@ -2863,13 +2872,22 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
       static const util::advanced_benchmark_dumper::counter verify_authority_counter( "transaction", "verify_authority" );
       util::advanced_benchmark_dumper::measurement benchmark( _benchmark_dumper );
 
-      const flat_set<public_key_type>& signature_keys = full_transaction->get_signature_keys();
+      const flat_set<public_key_type>* signature_keys = &full_transaction->get_signature_keys();
+      // signatures by registered post-quantum keys need the key registry, so they are checked here and not in the
+      // worker threads that recover the other keys
+      flat_set<public_key_type> with_registered_pq_keys;
+      if( BOOST_UNLIKELY( hive::protocol::pq_signatures_need_registry( trx ) ) )
+      {
+        with_registered_pq_keys = *signature_keys;
+        verify_registered_pq_signatures( *full_transaction, with_registered_pq_keys );
+        signature_keys = &with_registered_pq_keys;
+      }
       const required_authorities_type& required_authorities = full_transaction->get_required_authorities();
 
       hive::protocol::verify_authority(has_hardfork( HIVE_HARDFORK_1_28_ALLOW_STRICT_AND_MIXED_AUTHORITIES ),
                                        has_hardfork( HIVE_HARDFORK_1_28_ALLOW_REDUNDANT_SIGNATURES ),
                                        required_authorities,
-                                       signature_keys,
+                                       *signature_keys,
                                        authority_getters,
                                        HIVE_MAX_SIG_CHECK_DEPTH,
                                        has_hardfork(HIVE_HARDFORK_0_20) ? HIVE_MAX_AUTHORITY_MEMBERSHIP : 0,
@@ -2939,6 +2957,10 @@ void database::_apply_transaction(const std::shared_ptr<full_transaction_type>& 
 
     benchmark.stop( dupe_check_counter );
   }
+
+  // the key registry is consensus state: filled whatever the skip flags, so a replay rebuilds it
+  if( BOOST_UNLIKELY( hive::protocol::find_pq_key_registrations( trx ) != nullptr ) )
+    register_pq_public_keys( trx );
 
   notify_pre_apply_transaction( note );
   rc().reset_tx_info( *full_transaction );
