@@ -1,6 +1,7 @@
 #pragma once
 #include <hive/protocol/authority.hpp>
 #include <hive/protocol/operations.hpp>
+#include <hive/protocol/pq_signatures.hpp>
 #include <hive/protocol/sign_state_types.hpp>
 #include <hive/protocol/types.hpp>
 
@@ -17,7 +18,8 @@ namespace hive { namespace protocol {
     fc::time_point_sec expiration;
 
     vector<operation>  operations;
-    extensions_type    extensions;
+    /// may carry post-quantum signatures (see pq_signatures.hpp); they are excluded from digest(), id() and sig_digest()
+    transaction_extensions_type extensions;
 
     digest_type         digest(hive::protocol::pack_type pack)const;
     transaction_id_type id(hive::protocol::pack_type pack)const;

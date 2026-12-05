@@ -50,6 +50,26 @@ full_transaction_type::~full_transaction_type()
     fc_ilog(fc::logger::get("worker_thread"), "transaction required authorities pre-computed, but full_transaction_type::get_required_authorities() was never called");
 }
 
+namespace
+{
+  /**
+   * Writes the serialized transaction slice as signers hash it: with its post-quantum signatures extension left out
+   * (see hive/protocol/pq_signatures.hpp). Extensions are the last field of a transaction and hold no assets, so the
+   * bytes before them are copied as they are and only the remaining extensions are packed again: no need to know
+   * whether the transaction was packed in legacy or HF26 format, and no lock is taken.
+   */
+  template<typename Encoder>
+  void write_transaction_without_pq_signatures(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
+                                               Encoder& enc)
+  {
+    const size_t extensions_size = fc::raw::pack_size(trx.extensions);
+    FC_ASSERT(serialized.begin + extensions_size <= serialized.transaction_end, "Malformed transaction extensions");
+    const char* extensions_begin = serialized.transaction_end - extensions_size;
+    enc.write(serialized.begin, extensions_begin - serialized.begin);
+    fc::raw::pack(enc, hive::protocol::strip_pq_signatures(trx).extensions);
+  }
+}
+
 const signed_transaction& full_transaction_type::get_transaction() const
 { 
   if (std::holds_alternative<contained_in_block_info>(storage))
@@ -101,7 +121,15 @@ const hive::protocol::digest_type& full_transaction_type::get_digest() const
     std::lock_guard<std::mutex> guard(results_mutex);
     if (!has_digest_and_transaction_id.load(std::memory_order_consume))
     {
-      digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
+      // post-quantum signatures sit in the transaction's extensions but are not hashed: re-serialize without them
+      if (BOOST_UNLIKELY(hive::protocol::has_pq_signatures(get_transaction())))
+      {
+        hive::protocol::digest_type::encoder enc;
+        write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, enc);
+        digest = enc.result();
+      }
+      else
+        digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
       transaction_id = hive::protocol::transaction_id_type();
       memcpy(transaction_id._hash, digest._hash, std::min(sizeof(hive::protocol::transaction_id_type), sizeof(hive::protocol::digest_type)));
       has_digest_and_transaction_id.store(true, std::memory_order_release);
@@ -115,7 +143,10 @@ hive::protocol::digest_type full_transaction_type::compute_sig_digest(const hive
 {
   hive::protocol::digest_type::encoder enc;
   fc::raw::pack(enc, chain_id);
-  enc.write(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
+  if (BOOST_UNLIKELY(hive::protocol::has_pq_signatures(get_transaction())))
+    write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, enc);
+  else
+    enc.write(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
   return enc.result();
 }
 
@@ -152,6 +183,12 @@ void full_transaction_type::compute_signature_keys() const
           HIVE_ASSERT(new_signature_info.signature_keys.insert(fc::ecc::public_key(signature, new_signature_info.sig_digest)).second,
                       hive::protocol::tx_duplicate_sig,
                       "Duplicate signature detected");
+        }
+        const size_t pq_signatures = hive::protocol::pq_signature_count(get_transaction());
+        if (pq_signatures)
+        {
+          number_of_signatures_recovered.fetch_add(pq_signatures, std::memory_order_relaxed);
+          hive::protocol::add_pq_signature_keys(get_transaction(), new_signature_info.sig_digest, new_signature_info.signature_keys);
         }
       }
       FC_RETHROW_EXCEPTIONS(error, "")
@@ -491,7 +528,8 @@ bool has_acceptable_pending_signature_count(const full_transaction_type& full_tr
 {
   // the bound is never below HIVE_MAX_SIG_CHECK_ACCOUNTS * HIVE_MAX_AUTHORITY_MEMBERSHIP, so only a transaction with
   // more signatures has its required authorities counted
-  const size_t signatures = full_transaction.get_transaction().signatures.size();
+  const size_t signatures = full_transaction.get_transaction().signatures.size() +
+                            hive::protocol::pq_signature_count(full_transaction.get_transaction());
   return signatures <= size_t(HIVE_MAX_SIG_CHECK_ACCOUNTS) * HIVE_MAX_AUTHORITY_MEMBERSHIP ||
          signatures <= max_pending_transaction_signatures(full_transaction);
 }

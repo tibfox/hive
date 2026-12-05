@@ -2781,6 +2781,10 @@ void database::validate_transaction(const std::shared_ptr<full_transaction_type>
 {
   const signed_transaction& trx = full_transaction->get_transaction();
 
+  // post-quantum signatures are consensus-rejected until their hardfork, whatever the skip flags
+  FC_ASSERT( has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) || !hive::protocol::has_pq_signatures( trx ),
+             "Post-quantum signatures are not allowed before hardfork ${hf}", ("hf", HIVE_HARDFORK_1_29) );
+
   //Skip all manner of expiration and TaPoS checking if we're on block 1; It's impossible that the transaction is
   //expired, and TaPoS makes no sense as no blocks exist.
   if (BOOST_LIKELY(head_block_num() > 0))

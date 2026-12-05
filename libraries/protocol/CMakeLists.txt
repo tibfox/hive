@@ -39,6 +39,7 @@ SET( STATIC_SOURCES authority_verification_tracer.cpp
    authority.cpp
    operations.cpp
    transaction.cpp
+   pq_signatures.cpp
    transaction_util.cpp
    block.cpp
    merkle.cpp

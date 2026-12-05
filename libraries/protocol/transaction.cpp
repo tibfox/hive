@@ -20,6 +20,10 @@ digest_type signed_transaction::merkle_digest( hive::protocol::pack_type pack )c
 
 digest_type transaction::digest( hive::protocol::pack_type pack )const
 {
+  // post-quantum signatures are not part of what is hashed (and signed): see pq_signatures.hpp
+  if( has_pq_signatures( *this ) )
+    return strip_pq_signatures( *this ).digest( pack );
+
   hive::protocol::serialization_mode_controller::pack_guard guard( pack );
   digest_type::encoder enc;
   fc::raw::pack( enc, *this );
@@ -28,6 +32,9 @@ digest_type transaction::digest( hive::protocol::pack_type pack )const
 
 digest_type transaction::sig_digest( const chain_id_type& chain_id, hive::protocol::pack_type pack )const
 {
+  if( has_pq_signatures( *this ) )
+    return strip_pq_signatures( *this ).sig_digest( chain_id, pack );
+
   digest_type::encoder enc;
 
   hive::protocol::serialization_mode_controller::pack_guard guard( pack );
@@ -41,6 +48,7 @@ void transaction::validate() const
 {
   HIVE_PROTOCOL_NUMBER_ASSERT( operations.size() > 0, "A transaction must have at least one operation",
     ( "subject", operations.size() )( "trx", *this ) );
+  validate_pq_signatures( *this );
   for( const auto& op : operations )
     operation_validate(op);
 }
@@ -49,6 +57,7 @@ void transaction::validate( const std::function<void( const operation& op, bool 
 {
   HIVE_PROTOCOL_NUMBER_ASSERT( 0 < operations.size(), "A transaction must have at least one operation",
     ( "subject", operations.size() )( "trx", *this ) );
+  validate_pq_signatures( *this );
   for( const auto& op : operations )
   {
     notify( op, false );
@@ -111,6 +120,7 @@ flat_set<public_key_type> signed_transaction::get_signature_keys( const chain_id
       tx_duplicate_sig,
       "Duplicate signature detected" );
   }
+  add_pq_signature_keys( *this, d, result );
   return result;
 } FC_CAPTURE_AND_RETHROW() }
 
