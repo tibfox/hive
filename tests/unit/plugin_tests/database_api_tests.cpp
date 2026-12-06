@@ -2,6 +2,7 @@
 #include <boost/test/unit_test.hpp>
 #include <hive/plugins/database_api/database_api_plugin.hpp>
 #include <hive/plugins/database_api/database_api.hpp>
+#include <hive/protocol/pq_signatures.hpp>
 
 #include "../db_fixture/hived_fixture.hpp"
 
@@ -653,6 +654,84 @@ BOOST_AUTO_TEST_CASE( verify_signatures_test )
   FAIL( need_bob_active, alice_owner );
   OK( need_bob_active, alice_active );
 
+} FC_LOG_AND_RETHROW() }
+
+BOOST_AUTO_TEST_CASE( verify_pq_message_signatures_test )
+{ try {
+  // PROTOTYPE: post-quantum message signatures (log in with Hive), see hive/protocol/pq_signatures.hpp
+  using namespace hive::plugins::database_api;
+  ACTORS( DEFAULT_VESTING, (alice)(bob) );
+  vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+  generate_block();
+  BOOST_REQUIRE( db->has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) );
+
+  const pq_private_key_type alice_pq = fc::sha256::hash( std::string( "alice-pq-posting" ) );
+  const public_key_type alice_commitment = pq_key_commitment( alice_pq );
+  {
+    account_update2_operation op;
+    op.account = "alice";
+    op.posting = authority( 1, alice_commitment, 1 );
+    push_transaction( op, alice_private_key );
+  }
+  generate_block();
+
+  const auto digest = fc::sha256::hash( std::string( "log in to example.com, nonce 42" ) );
+  verify_signatures_args need_posting;
+  need_posting.hash = digest;
+  need_posting.required_posting = { "alice" };
+
+  BOOST_TEST_MESSAGE( "A signature that carries its public key verifies before the key is registered" );
+  need_posting.pq_signatures = { sign_pq_message( digest, alice_pq, true ) };
+  BOOST_REQUIRE( database_api->verify_signatures( need_posting ).valid );
+
+  BOOST_TEST_MESSAGE( "Without the public key it needs the registry" );
+  need_posting.pq_signatures = { sign_pq_message( digest, alice_pq, false ) };
+  BOOST_REQUIRE( !database_api->verify_signatures( need_posting ).valid );
+  {
+    // first transaction signed by the key registers it
+    custom_json_operation op;
+    op.required_posting_auths.insert( "alice" );
+    op.id = "pq_test";
+    op.json = "{}";
+    signed_transaction tx;
+    tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+    tx.operations.push_back( op );
+    register_pq_key( tx, alice_pq );
+    sign_pq( tx, alice_pq, db->get_chain_id(), serialization_mode_controller::get_current_pack() );
+    push_transaction( tx );
+    generate_block();
+  }
+  BOOST_REQUIRE( database_api->verify_signatures( need_posting ).valid );
+
+  BOOST_TEST_MESSAGE( "...but only for the authority holding the key, and only over the signed digest" );
+  verify_signatures_args need_active = need_posting;
+  need_active.required_posting.clear();
+  need_active.required_active = { "alice" };
+  BOOST_REQUIRE( !database_api->verify_signatures( need_active ).valid );
+  verify_signatures_args other_digest = need_posting;
+  other_digest.hash = fc::sha256::hash( std::string( "something else" ) );
+  BOOST_REQUIRE( !database_api->verify_signatures( other_digest ).valid );
+
+  BOOST_TEST_MESSAGE( "JSON form: a hex string, like a secp256k1 signature" );
+  const fc::variant v = fc::variant( need_posting );
+  BOOST_REQUIRE( v[ "pq_signatures" ].get_array().at( 0 ).is_string() );
+  BOOST_REQUIRE( database_api->verify_signatures( v.as< verify_signatures_args >() ).valid );
+
+  BOOST_TEST_MESSAGE( "Old style secp256k1 signatures still work, also mixed with post-quantum ones" );
+  verify_signatures_args classic;
+  classic.hash = digest;
+  classic.required_active = { "alice" };
+  classic.signatures = { alice_private_key.sign_compact( digest ) };
+  BOOST_REQUIRE( database_api->verify_signatures( classic ).valid );
+
+  BOOST_TEST_MESSAGE( "find_pq_public_keys returns the public key itself when asked" );
+  find_pq_public_keys_args find;
+  find.keys = { alice_commitment };
+  BOOST_REQUIRE( !database_api->find_pq_public_keys( find ).keys.at( 0 ).public_key );
+  find.include_public_keys = true;
+  const auto found = database_api->find_pq_public_keys( find );
+  const auto expected = fc::pq::mldsa44::public_key_from_seed( alice_pq );
+  BOOST_REQUIRE( *found.keys.at( 0 ).public_key == fc::to_hex( expected.data, expected.size() ) );
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -22,8 +22,16 @@ void initialize_core_indexes_14( database& db )
 std::optional< fc::pq::mldsa44::public_key_data > database::find_pq_public_key( const public_key_type& commitment ) const
 {
   const auto* key = find< pq_public_key_object, by_pq_commitment >( commitment );
-  if( key == nullptr )
+  if( key == nullptr || key->key.which() != hive::protocol::pq_public_key::tag< hive::protocol::mldsa44_public_key >::value )
     return std::optional< fc::pq::mldsa44::public_key_data >();
+  return key->key.get< hive::protocol::mldsa44_public_key >().key;
+}
+
+std::optional< hive::protocol::pq_public_key > database::find_any_pq_public_key( const public_key_type& commitment ) const
+{
+  const auto* key = find< pq_public_key_object, by_pq_commitment >( commitment );
+  if( key == nullptr )
+    return std::optional< hive::protocol::pq_public_key >();
   return key->key;
 }
 
@@ -43,7 +51,7 @@ void database::register_pq_public_keys( const signed_transaction& trx )
     create< pq_public_key_object >( [&]( pq_public_key_object& o )
     {
       o.commitment = commitment;
-      o.key = k.get< hive::protocol::mldsa44_public_key >().key;
+      o.key = k;
       o.registered_in_block = _current_block_num;
     } );
   }
@@ -89,6 +97,43 @@ void database::validate_pq_witness_root( const full_block_type& full_block, uint
     HIVE_ASSERT( skip & skip_transaction_signatures, block_body_mismatch_exception,
       "Block ${n} commits to post-quantum signatures that it does not carry (pruned); it can only be applied "
       "without signature checks (replay, or sync below a checkpoint)", ("n", full_block.get_block_num()) );
+  }
+}
+
+void database::validate_pq_block_signature( const full_block_type& full_block, uint32_t skip ) const
+{
+  // The pq_block_signature header extension is in neither the block digest nor the block id, so everything wrong
+  // with it is a block_body_mismatch_exception: a bad copy (or one with the signature pruned), not a bad block. The
+  // key is named by pq_block_signer, which is in the id, so a copy cannot pass off a signature by another key.
+  const signed_block_header& header = full_block.get_block_header();
+  const hive::protocol::pq_block_signer* signer = hive::protocol::find_pq_block_signer( header );
+  const hive::protocol::pq_block_signature* signature = hive::protocol::find_pq_block_signature( header );
+  if( signer == nullptr )
+  {
+    HIVE_ASSERT( signature == nullptr, block_body_mismatch_exception,
+      "Block ${n} carries a post-quantum block signature but names no post-quantum signer", ("n", full_block.get_block_num()) );
+    return;
+  }
+  // witness_signature is part of the id: a non-empty one is a fault of the block itself (one encoding per block)
+  FC_ASSERT( header.witness_signature == hive::protocol::signature_type(),
+    "Block ${n} is signed with a post-quantum key but has a secp256k1 witness_signature", ("n", full_block.get_block_num()) );
+  if( signature == nullptr )
+  {
+    HIVE_ASSERT( skip & skip_witness_signature, block_body_mismatch_exception,
+      "Post-quantum producer signature of block ${n} is missing (pruned); it can only be applied without signature "
+      "checks (replay, or sync below a checkpoint)", ("n", full_block.get_block_num()) );
+    return;
+  }
+  if( skip & skip_witness_signature )
+    return;
+  try
+  {
+    full_block.get_signing_key(); // verifies the signature against the key the header names
+  }
+  catch( const fc::exception& e )
+  {
+    FC_THROW_EXCEPTION( block_body_mismatch_exception, "Post-quantum producer signature of block ${n} is invalid: ${e}",
+                        ("n", full_block.get_block_num())("e", e.to_string()) );
   }
 }
 

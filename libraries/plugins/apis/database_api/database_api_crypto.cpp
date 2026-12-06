@@ -157,6 +157,23 @@ DEFINE_API_IMPL( database_api_impl, verify_signatures )
   verify_signatures_return result;
   result.valid = true;
 
+  // post-quantum signatures name their key; an invalid one fails the whole check (it cannot just recover another key)
+  const hive::protocol::pq_key_lookup registry = pq_registry_of( _db );
+  for( const auto& pq_sig : args.pq_signatures )
+  {
+    public_key_type signer;
+    try
+    {
+      signer = hive::protocol::verify_pq_message( args.hash, pq_sig, &registry );
+    }
+    catch( const fc::exception& )
+    {
+      result.valid = false;
+      return result;
+    }
+    HIVE_ASSERT( sig_keys.insert( signer ).second, protocol::tx_duplicate_sig, "Duplicate signature detected" );
+  }
+
   // verify authority throws on failure, catch and return false
   try
   {
@@ -180,8 +197,23 @@ DEFINE_API_IMPL( database_api_impl, find_pq_public_keys )
   for( const public_key_type& commitment : args.keys )
   {
     const auto* key = _db.find< chain::pq_public_key_object, chain::by_pq_commitment >( commitment );
-    if( key != nullptr )
-      result.keys.push_back( { key->commitment, key->registered_in_block } );
+    if( key == nullptr )
+      continue;
+    api_pq_public_key found{ key->commitment, key->registered_in_block };
+    if( args.include_public_keys )
+    {
+      if( key->key.which() == hive::protocol::pq_public_key::tag< hive::protocol::mldsa44_public_key >::value )
+      {
+        const auto& k = key->key.get< hive::protocol::mldsa44_public_key >().key;
+        found.public_key = fc::to_hex( k.data, k.size() );
+      }
+      else
+      {
+        const auto& k = key->key.get< hive::protocol::mlkem768_public_key >().key;
+        found.public_key = fc::to_hex( k.data, k.size() );
+      }
+    }
+    result.keys.push_back( std::move( found ) );
   }
   return result;
 }

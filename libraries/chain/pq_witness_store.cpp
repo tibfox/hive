@@ -28,7 +28,6 @@ namespace
     return std::stoll( number );
   }
 
-  typedef std::vector< std::pair< uint32_t, hive::protocol::pq_signatures_extension > > block_signatures;
 }
 
 /// what one record of the store holds: the post-quantum signatures of one block, by transaction index
@@ -40,13 +39,14 @@ struct pq_witness_record_transaction
 
 struct pq_witness_record
 {
-  std::vector< pq_witness_record_transaction > transactions;
+  std::vector< pq_witness_record_transaction >              transactions;
+  std::optional< hive::protocol::pq_block_signature >       block_signature; ///< of a block signed with a post-quantum key
 };
 
 } } // hive::chain
 
 FC_REFLECT( hive::chain::pq_witness_record_transaction, (transaction_index)(signatures) )
-FC_REFLECT( hive::chain::pq_witness_record, (transactions) )
+FC_REFLECT( hive::chain::pq_witness_record, (transactions)(block_signature) )
 
 namespace hive { namespace chain {
 
@@ -123,13 +123,14 @@ std::shared_ptr<full_block_type> pq_witness_store::store_and_strip( const std::s
 {
   if( !is_pruning() )
     return block;
-  const block_signatures signatures = block->get_pq_signatures();
+  const full_block_type::pq_block_witness signatures = block->get_pq_signatures();
   if( signatures.empty() )
     return block;
 
   pq_witness_record record;
-  for( const auto& s : signatures )
+  for( const auto& s : signatures.transaction_signatures )
     record.transactions.push_back( { s.first, s.second } );
+  record.block_signature = signatures.block_signature;
   const std::vector< char > packed = fc::raw::pack_to_vector( record );
   const uint32_t block_num = block->get_block_num();
   {
@@ -179,13 +180,15 @@ std::shared_ptr<full_block_type> pq_witness_store::restore( const std::shared_pt
   }
   try
   {
-    if( hive::protocol::block_has_pq_signatures( block->get_block() ) )
+    if( hive::protocol::block_has_pq_signatures( block->get_block() ) ||
+        hive::protocol::find_pq_block_signature( block->get_block_header() ) != nullptr )
       return block; // not pruned (written before pruning was switched on)
     pq_witness_record record;
     fc::raw::unpack_from_vector( packed, record );
-    block_signatures signatures;
+    full_block_type::pq_block_witness signatures;
     for( const auto& t : record.transactions )
-      signatures.emplace_back( t.transaction_index, t.signatures );
+      signatures.transaction_signatures.emplace_back( t.transaction_index, t.signatures );
+    signatures.block_signature = record.block_signature;
     return block->create_with_pq_signatures_restored( signatures );
   }
   catch( const fc::exception& e )

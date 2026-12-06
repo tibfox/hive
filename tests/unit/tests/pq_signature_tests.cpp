@@ -12,6 +12,7 @@
 #include <hive/chain/rc/resource_count.hpp>
 
 #include <hive/protocol/pq_signatures.hpp>
+#include <hive/protocol/crypto_memo.hpp>
 #include <hive/protocol/transaction.hpp>
 
 #include <fc/crypto/pq_dsa.hpp>
@@ -44,6 +45,22 @@ void require_failure( F&& f, const std::string& expected )
     return;
   }
   BOOST_FAIL( "expected a failure containing '" + expected + "'" );
+}
+
+// runs f and requires a block_body_mismatch_exception (a bad copy) whose details contain expected
+template< typename F >
+void require_bad_copy( F&& f, const std::string& expected )
+{
+  try
+  {
+    f();
+  }
+  catch( const hive::chain::block_body_mismatch_exception& e )
+  {
+    BOOST_REQUIRE_MESSAGE( e.to_detail_string().find( expected ) != std::string::npos, "expected '" + expected + "'" );
+    return;
+  }
+  BOOST_FAIL( "expected a block_body_mismatch_exception containing '" + expected + "'" );
 }
 
 pq_private_key_type pq_key( const std::string& name )
@@ -507,7 +524,7 @@ BOOST_AUTO_TEST_CASE( key_registry )
     BOOST_REQUIRE( is_registered( alice_pq ) );
     {
       const auto& obj = db->get< pq_public_key_object, by_pq_commitment >( pq_key_commitment( alice_pq ) );
-      BOOST_REQUIRE( obj.key == fc::pq::mldsa44::public_key_from_seed( alice_pq ) );
+      BOOST_REQUIRE( obj.key.get< mldsa44_public_key >().key == fc::pq::mldsa44::public_key_from_seed( alice_pq ) );
       BOOST_REQUIRE_EQUAL( obj.registered_in_block, db->head_block_num() );
     }
 
@@ -657,6 +674,325 @@ BOOST_AUTO_TEST_CASE( api_verification_uses_the_registry )
     BOOST_TEST_MESSAGE( "The registry lookup behind find_pq_public_keys" );
     BOOST_REQUIRE( db->find_pq_public_key( pq_key_commitment( alice_pq ) ).has_value() );
     BOOST_REQUIRE( !db->find_pq_public_key( pq_key_commitment( pq_key( "nobody" ) ) ).has_value() );
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+/*
+ * The other uses of keys: signed messages, encrypted memos, accounts that use post-quantum keys for everything.
+ */
+BOOST_FIXTURE_TEST_SUITE( pq_key_use_tests, pq_fixture )
+
+BOOST_AUTO_TEST_CASE( message_signatures )
+{
+  try
+  {
+    const auto key = pq_key( "message" );
+    const public_key_type commitment = pq_key_commitment( key );
+    const digest_type digest = fc::sha256::hash( std::string( "log in to example.com, nonce 42" ) );
+
+    BOOST_TEST_MESSAGE( "A message signature names its signer and, if asked, carries the public key" );
+    const pq_message_signature with_key = sign_pq_message( digest, key, true );
+    const pq_message_signature without_key = sign_pq_message( digest, key, false );
+    BOOST_REQUIRE( with_key.signer == commitment && with_key.key.has_value() && !without_key.key.has_value() );
+    BOOST_REQUIRE( verify_pq_message( digest, with_key ) == commitment );
+    BOOST_TEST_MESSAGE( "  " + std::to_string( fc::raw::pack_size( with_key ) ) + " bytes with the key, " +
+      std::to_string( fc::raw::pack_size( without_key ) ) + " without" );
+
+    BOOST_TEST_MESSAGE( "Without the key a verifier looks it up (in the registry)" );
+    require_failure( [&]{ verify_pq_message( digest, without_key ); }, "no key registry" );
+    const pq_key_lookup knows_it = [&]( const public_key_type& c ) -> std::optional< fc::pq::mldsa44::public_key_data >
+    {
+      if( c == commitment )
+        return fc::pq::mldsa44::public_key_from_seed( key );
+      return std::optional< fc::pq::mldsa44::public_key_data >();
+    };
+    const pq_key_lookup knows_nothing = []( const public_key_type& ) { return std::optional< fc::pq::mldsa44::public_key_data >(); };
+    BOOST_REQUIRE( verify_pq_message( digest, without_key, &knows_it ) == commitment );
+    require_failure( [&]{ verify_pq_message( digest, without_key, &knows_nothing ); }, "Unknown post-quantum key" );
+
+    BOOST_TEST_MESSAGE( "It proves nothing for another digest, another key, or a key swapped in" );
+    require_failure( [&]{ verify_pq_message( fc::sha256::hash( std::string( "other" ) ), with_key ); },
+                     "Invalid post-quantum message signature" );
+    {
+      pq_message_signature swapped = with_key;
+      swapped.key = pq_public_key( mldsa44_public_key{ fc::pq::mldsa44::public_key_from_seed( pq_key( "mallory" ) ) } );
+      require_failure( [&]{ verify_pq_message( digest, swapped ); }, "does not match its signer" );
+      pq_message_signature renamed = sign_pq_message( digest, pq_key( "mallory" ), true );
+      renamed.signer = commitment;
+      require_failure( [&]{ verify_pq_message( digest, renamed ); }, "does not match its signer" );
+    }
+
+    BOOST_TEST_MESSAGE( "Domain separation: a transaction or block signature over the same 32 bytes is no message signature" );
+    {
+      signed_transaction tx = make_transaction( posting_op( "alice" ) );
+      sign_pq( tx, key, db->get_chain_id(), pack() );
+      const digest_type sig_digest = tx.sig_digest( db->get_chain_id(), pack() );
+      pq_message_signature from_tx;
+      from_tx.signer = commitment;
+      from_tx.key = pq_public_key( mldsa44_public_key{ fc::pq::mldsa44::public_key_from_seed( key ) } );
+      from_tx.signature = find_pq_signatures( tx )->signatures.at( 0 );
+      require_failure( [&]{ verify_pq_message( sig_digest, from_tx ); }, "Invalid post-quantum message signature" );
+
+      const pq_block_signature block_sig = sign_pq_block( digest, key );
+      pq_message_signature from_block = with_key;
+      from_block.signature = block_sig.signature;
+      require_failure( [&]{ verify_pq_message( digest, from_block ); }, "Invalid post-quantum message signature" );
+      // and the other way round
+      pq_block_signature from_message{ block_sig.key, with_key.signature };
+      require_failure( [&]{ verify_pq_block_signature( digest, from_message ); }, "Invalid post-quantum block signature" );
+    }
+
+    BOOST_TEST_MESSAGE( "Text form: hex of the binary form, round trip; garbage is refused" );
+    const std::string text = pq_message_signature_to_string( with_key );
+    BOOST_REQUIRE( pq_message_signature_from_string( text ).signer == commitment );
+    BOOST_REQUIRE( verify_pq_message( digest, pq_message_signature_from_string( text ) ) == commitment );
+    require_failure( [&]{ pq_message_signature_from_string( text + "00" ); }, "Trailing bytes" );
+    require_failure( [&]{ pq_message_signature_from_string( "zz" ); }, "Not a post-quantum message signature" );
+    BOOST_REQUIRE( fc::variant( with_key ).as_string() == text );
+
+    BOOST_TEST_MESSAGE( "A memo key commitment cannot sign messages" );
+    {
+      pq_message_signature by_memo_key = with_key;
+      by_memo_key.signer = pq_memo_key_commitment( pq_key( "memo" ) );
+      require_failure( [&]{ verify_pq_message( digest, by_memo_key ); }, "not a post-quantum signing key commitment" );
+    }
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( encrypted_memos )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice)(bob) );
+    vest( "alice", HIVE_asset( 100'000 ) ); // key registrations pay persistent state RC
+    fund( "bob", HIVE_asset( 1'000 ) );
+    generate_block();
+    inject_hardfork( HIVE_HARDFORK_1_29 );
+
+    const pq_memo_private_key_type alice_memo = derive_pq_memo_private_key( "alice", "alice's master password" );
+    const fc::pq::mlkem768::public_key_data alice_memo_public = fc::pq::mlkem768::public_key_from_seed( alice_memo );
+    const public_key_type alice_memo_commitment = pq_memo_key_commitment( alice_memo );
+    BOOST_REQUIRE( is_pq_memo_key_commitment( alice_memo_commitment ) && !is_pq_key_commitment( alice_memo_commitment ) );
+    BOOST_REQUIRE( (uint8_t)alice_memo_commitment.key_data.data[0] == HIVE_PQ_KEY_TAG_MLKEM768 );
+
+    BOOST_TEST_MESSAGE( "The memo key goes on chain with the account_update that sets it, signed by the (secp256k1) active key" );
+    {
+      account_update_operation op;
+      op.account = "alice";
+      op.memo_key = alice_memo_commitment;
+      signed_transaction tx = make_transaction( op );
+      register_pq_memo_key( tx, alice_memo_public );
+      push_transaction( tx, alice_private_key );
+      generate_block();
+    }
+    BOOST_REQUIRE( db->get_account( "alice" ).memo_key == alice_memo_commitment );
+    {
+      const auto registered = db->find_any_pq_public_key( alice_memo_commitment );
+      BOOST_REQUIRE( registered && registered->get< mlkem768_public_key >().key == alice_memo_public );
+      BOOST_REQUIRE( !db->find_pq_public_key( alice_memo_commitment ) ); // not a signing key
+    }
+
+    BOOST_TEST_MESSAGE( "A memo key commitment cannot be used as a signer" );
+    {
+      signed_transaction tx = make_transaction( posting_op( "alice" ) );
+      pq_signers_extension signers;
+      signers.keys.push_back( alice_memo_commitment );
+      tx.extensions.insert( transaction_extension( signers ) );
+      require_failure( [&]{ push_transaction( tx, alice_post_key ); }, "not a known post-quantum key commitment" );
+    }
+
+    crypto_memo cm;
+    const fc::ecc::private_key bob_memo = generate_private_key( "bob_memo" );
+    const fc::sha256 bob_secret = bob_memo.get_secret();
+    const public_key_type bob_memo_public( bob_memo.get_public_key() );
+    const std::string text = "#Hi Alice, this memo stays private after secp256k1 is broken.";
+
+    BOOST_TEST_MESSAGE( "bob (classic memo key) writes to alice (post-quantum memo key)" );
+    const std::string memo = cm.encrypt_pq( bob_memo_public, bob_secret, alice_memo_public, text,
+                                            fc::sha256::hash( std::string( "randomness" ) ), 1234 );
+    BOOST_REQUIRE( crypto_memo::is_pq_memo( memo ) );
+    BOOST_TEST_MESSAGE( "  " + std::to_string( text.size() - 1 ) + " characters become " + std::to_string( memo.size() ) +
+                        " (limit " + std::to_string( HIVE_MAX_MEMO_SIZE ) + ")" );
+    auto finder = [&]( std::map< public_key_type, fc::sha256 > keys )
+    {
+      return [keys]( const public_key_type& k ) -> std::optional< fc::sha256 >
+      {
+        auto it = keys.find( k );
+        if( it == keys.end() )
+          return std::optional< fc::sha256 >();
+        return it->second;
+      };
+    };
+    BOOST_REQUIRE( *cm.decrypt_pq( finder( { { alice_memo_commitment, alice_memo } } ), memo ) == text.substr( 1 ) );
+    BOOST_TEST_MESSAGE( "...the sender can read it too, with the secret behind the key in `from`" );
+    BOOST_REQUIRE( *cm.decrypt_pq( finder( { { bob_memo_public, bob_secret } } ), memo ) == text.substr( 1 ) );
+    BOOST_TEST_MESSAGE( "...nobody else can, and a changed memo does not decrypt to the text (as today, the signed transfer, "
+                        "not the memo, protects it against changes)" );
+    BOOST_REQUIRE( !cm.decrypt_pq( finder( { { pq_memo_key_commitment( pq_key( "eve" ) ), pq_key( "eve" ) } } ), memo ) );
+    BOOST_REQUIRE( !cm.decrypt_pq( finder( { { alice_memo_commitment, pq_key( "eve" ) } } ), memo ) );
+    {
+      std::vector< char > raw = fc::from_base58( memo.substr( 1 ) );
+      raw[ raw.size() - 20 ] ^= 1;
+      const auto changed = cm.decrypt_pq( finder( { { alice_memo_commitment, alice_memo } } ), "#" + fc::to_base58( raw ) );
+      BOOST_REQUIRE( !changed || *changed != text.substr( 1 ) );
+      raw = fc::from_base58( memo.substr( 1 ) );
+      raw[ 33 + 33 + 8 + 4 + 2 + 100 ] ^= 1; // inside the ML-KEM ciphertext
+      BOOST_REQUIRE( !cm.decrypt_pq( finder( { { alice_memo_commitment, alice_memo } } ), "#" + fc::to_base58( raw ) ) );
+    }
+    BOOST_TEST_MESSAGE( "...an old wallet sees the usual memo layout and gives the memo back unchanged instead of failing" );
+    BOOST_REQUIRE( cm.decrypt( []( const fc::ecc::public_key& ) { return fc::optional< fc::ecc::private_key >(); }, memo ) == memo );
+
+    BOOST_TEST_MESSAGE( "A sender with a post-quantum memo key writes to it the same way, and the transfer goes through" );
+    {
+      const std::string self = cm.encrypt_pq( alice_memo_commitment, alice_memo, alice_memo_public, "#note to self",
+                                              fc::sha256::hash( std::string( "r2" ) ) );
+      BOOST_REQUIRE( *cm.decrypt_pq( finder( { { alice_memo_commitment, alice_memo } } ), self ) == "note to self" );
+      transfer_operation op = active_op( "bob", "alice" );
+      op.memo = memo;
+      push_transaction( op, bob_private_key );
+      generate_block();
+    }
+
+    BOOST_TEST_MESSAGE( "To a classic memo key, a post-quantum memo key holder writes a classic memo with its companion key" );
+    {
+      const fc::ecc::private_key companion = pq_memo_companion_key( alice_memo );
+      const std::string classic = cm.encrypt( companion, bob_memo_public, "#hello bob" );
+      BOOST_REQUIRE( !crypto_memo::is_pq_memo( classic ) );
+      const auto bob_finder = [&]( const fc::ecc::public_key& k ) -> fc::optional< fc::ecc::private_key >
+      {
+        if( public_key_type( k ) == bob_memo_public )
+          return bob_memo;
+        return fc::optional< fc::ecc::private_key >();
+      };
+      BOOST_REQUIRE( cm.decrypt( bob_finder, classic ) == "hello bob" );
+    }
+
+    BOOST_TEST_MESSAGE( "How much text fits under the memo size limit" );
+    {
+      size_t fits = 0;
+      for( size_t n = 200; n < 400; ++n )
+      {
+        const std::string m = cm.encrypt_pq( bob_memo_public, bob_secret, alice_memo_public, "#" + std::string( n, 'x' ),
+                                             fc::sha256::hash( std::string( "r3" ) ), 1 );
+        if( m.size() >= HIVE_MAX_MEMO_SIZE )
+          break;
+        fits = n;
+      }
+      BOOST_TEST_MESSAGE( "  up to " + std::to_string( fits ) + " bytes of text" );
+      BOOST_REQUIRE_GE( fits, 250u );
+    }
+
+    BOOST_TEST_MESSAGE( "Password derived memo keys are deterministic and differ from the signing keys" );
+    BOOST_REQUIRE( derive_pq_memo_private_key( "alice", "alice's master password" ) == alice_memo );
+    BOOST_REQUIRE( derive_pq_memo_private_key( "alice", "another password" ) != alice_memo );
+    BOOST_REQUIRE( derive_pq_private_key( "alice", "memo", "alice's master password" ) != alice_memo );
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( pq_only_account_lifecycle )
+{
+  try
+  {
+    ACTORS( DEFAULT_VESTING, (alice) );
+    fund( "alice", HIVE_asset( 1'000'000 ) );
+    vest( "alice", HIVE_asset( 100'000 ) );
+    generate_block();
+    inject_hardfork( HIVE_HARDFORK_1_29 );
+
+    const auto owner_key = pq_key( "carol-owner" );
+    const auto active_key = pq_key( "carol-active" );
+    const auto posting_key = pq_key( "carol-posting" );
+    const pq_memo_private_key_type memo_key = derive_pq_memo_private_key( "carol", "pw" );
+
+    BOOST_TEST_MESSAGE( "alice creates carol with post-quantum keys only (and registers carol's memo key)" );
+    {
+      account_create_operation op;
+      op.fee = db->get_witness_schedule_object().median_props.account_creation_fee.to_asset();
+      op.creator = "alice";
+      op.new_account_name = "carol";
+      op.owner = single_key_authority( pq_key_commitment( owner_key ) );
+      op.active = single_key_authority( pq_key_commitment( active_key ) );
+      op.posting = single_key_authority( pq_key_commitment( posting_key ) );
+      op.memo_key = pq_memo_key_commitment( memo_key );
+      signed_transaction tx = make_transaction( op );
+      register_pq_memo_key( tx, fc::pq::mlkem768::public_key_from_seed( memo_key ) );
+      push_transaction( tx, alice_private_key );
+      generate_block();
+    }
+    vest( "carol", HIVE_asset( 500'000 ) ); // five post-quantum keys to register, persistent state RC each
+    fund( "carol", HIVE_asset( 10'000 ) );
+    generate_block();
+
+    BOOST_TEST_MESSAGE( "carol transfers (active key, registered on first use) and posts (posting key)" );
+    push_signed( active_op( "carol", "alice" ), { active_key } );
+    push_signed( posting_op( "carol" ), { posting_key } );
+    generate_block();
+    BOOST_REQUIRE( is_registered( active_key ) && is_registered( posting_key ) );
+
+    BOOST_TEST_MESSAGE( "carol changes her posting key with her active key" );
+    const auto posting_key_2 = pq_key( "carol-posting-2" );
+    {
+      account_update2_operation op;
+      op.account = "carol";
+      op.posting = single_key_authority( pq_key_commitment( posting_key_2 ) );
+      push_signed( op, { active_key } );
+      generate_block();
+    }
+    require_failure( [&]{ push_signed( posting_op( "carol", "{\"old\":1}" ), { posting_key } ); }, "Missing Posting Authority" );
+    push_signed( posting_op( "carol", "{\"new\":1}" ), { posting_key_2 } );
+    generate_block();
+
+    BOOST_TEST_MESSAGE( "A thief with carol's owner key changes it ..." );
+    generate_blocks( db->head_block_time() + HIVE_OWNER_UPDATE_LIMIT );
+    const auto thief_key = pq_key( "thief" );
+    {
+      account_update_operation op;
+      op.account = "carol";
+      op.owner = single_key_authority( pq_key_commitment( thief_key ) );
+      op.memo_key = pq_memo_key_commitment( memo_key );
+      push_signed( op, { owner_key } );
+      generate_block();
+    }
+    BOOST_REQUIRE( ( db->get< account_authority_object, by_account >( "carol" ).get_owner().to_authority() ==
+                     single_key_authority( pq_key_commitment( thief_key ) ) ) );
+
+    BOOST_TEST_MESSAGE( "... and carol recovers the account through alice, proving the old and the new owner key" );
+    const auto new_owner_key = pq_key( "carol-owner-2" );
+    {
+      request_account_recovery_operation op;
+      op.recovery_account = "alice";
+      op.account_to_recover = "carol";
+      op.new_owner_authority = single_key_authority( pq_key_commitment( new_owner_key ) );
+      push_transaction( op, alice_private_key );
+      generate_block();
+    }
+    generate_blocks( db->head_block_time() + HIVE_OWNER_UPDATE_LIMIT );
+    {
+      recover_account_operation op;
+      op.account_to_recover = "carol";
+      op.new_owner_authority = single_key_authority( pq_key_commitment( new_owner_key ) );
+      op.recent_owner_authority = single_key_authority( pq_key_commitment( owner_key ) );
+      push_signed( op, { owner_key, new_owner_key } );
+      generate_block();
+    }
+    BOOST_REQUIRE( ( db->get< account_authority_object, by_account >( "carol" ).get_owner().to_authority() ==
+                     single_key_authority( pq_key_commitment( new_owner_key ) ) ) );
+
+    BOOST_TEST_MESSAGE( "carol changes her recovery account with the new owner key" );
+    {
+      change_recovery_account_operation op;
+      op.account_to_recover = "carol";
+      op.new_recovery_account = HIVE_INIT_MINER_NAME;
+      push_signed( op, { new_owner_key } );
+      generate_block();
+    }
+    validate_database();
   }
   FC_LOG_AND_RETHROW()
 }
@@ -886,6 +1222,151 @@ BOOST_AUTO_TEST_CASE( pruned_blocks_apply_without_signature_checks )
       HIVE_REQUIRE_EXCEPTION( push_block( make_block( 1, { full( t ) }, bogus ) ), "*declared == *actual",
                               block_body_mismatch_exception );
     }
+    validate_database();
+  }
+  FC_LOG_AND_RETHROW()
+}
+
+BOOST_AUTO_TEST_CASE( pq_witness_signing_key )
+{
+  try
+  {
+    const auto witness_pq = pq_key( "initminer-block-key" );
+    const public_key_type witness_commitment = pq_key_commitment( witness_pq );
+    db_plugin->add_pq_signing_key( witness_pq );
+
+    BOOST_TEST_MESSAGE( "A memo key cannot become a witness signing key" );
+    require_failure( [&]{ witness_create( HIVE_INIT_MINER_NAME, init_account_priv_key, "http://pq.example",
+                                          pq_memo_key_commitment( pq_key( "memo" ) ), HIVE_asset( 1000 ) ); },
+                     "A post-quantum memo key cannot be a witness signing key" );
+
+    BOOST_TEST_MESSAGE( "initminer switches to a post-quantum block signing key (witness_update, signed by its active key)" );
+    witness_create( HIVE_INIT_MINER_NAME, init_account_priv_key, "http://pq.example", witness_commitment, HIVE_asset( 1000 ) );
+    generate_block();
+    BOOST_REQUIRE( db->get_witness( HIVE_INIT_MINER_NAME ).signing_key == witness_commitment );
+
+    BOOST_TEST_MESSAGE( "Its blocks carry pq_block_signer and pq_block_signature; other witnesses' blocks stay secp256k1" );
+    std::shared_ptr< full_block_type > pq_block, classic_block;
+    for( int i = 0; i < 3 * HIVE_MAX_WITNESSES && !( pq_block && classic_block ); ++i )
+    {
+      generate_block();
+      auto head = get_chain_plugin().block_reader().get_block_by_number( db->head_block_num() );
+      if( head->get_block_header().witness == HIVE_INIT_MINER_NAME )
+        pq_block = head;
+      else
+        classic_block = head;
+    }
+    BOOST_REQUIRE( pq_block && classic_block );
+    const signed_block_header& header = pq_block->get_block_header();
+    BOOST_REQUIRE( find_pq_block_signer( header ) && find_pq_block_signer( header )->key == witness_commitment );
+    BOOST_REQUIRE( find_pq_block_signature( header ) != nullptr );
+    BOOST_REQUIRE( header.witness_signature == signature_type() );
+    BOOST_REQUIRE( pq_block->get_signing_key() == witness_commitment );
+    BOOST_REQUIRE( find_pq_block_signer( classic_block->get_block_header() ) == nullptr );
+    BOOST_REQUIRE( classic_block->get_signing_key() == init_account_pub_key );
+    const size_t signature_size = fc::raw::pack_size( block_header_extensions( *find_pq_block_signature( header ) ) );
+    BOOST_TEST_MESSAGE( "  producer signature with public key: " + std::to_string( signature_size ) + " bytes per block, prunable" );
+
+    BOOST_TEST_MESSAGE( "Pruned: same id and digest, same weight, applies only without signature checks" );
+    const auto stripped = pq_block->create_with_pq_signatures_stripped();
+    BOOST_REQUIRE( find_pq_block_signature( stripped->get_block_header() ) == nullptr );
+    BOOST_REQUIRE( find_pq_block_signer( stripped->get_block_header() ) != nullptr );
+    BOOST_REQUIRE( stripped->get_block_id() == pq_block->get_block_id() );
+    BOOST_REQUIRE( full_block_type::create_from_uncompressed_block_data(
+      std::unique_ptr< char[] >( [&]{ auto& r = stripped->get_uncompressed_block(); char* c = new char[ r.raw_size ]; memcpy( c, r.raw_bytes.get(), r.raw_size ); return c; }() ),
+      stripped->get_uncompressed_block().raw_size )->get_block_id() == pq_block->get_block_id() ); // also recomputed from bytes
+    BOOST_REQUIRE( stripped->get_digest() == pq_block->get_digest() );
+    BOOST_REQUIRE_EQUAL( stripped->get_block_weight(), pq_block->get_block_weight() );
+    BOOST_REQUIRE_EQUAL( pq_block->get_uncompressed_block_size() - stripped->get_uncompressed_block_size(), signature_size );
+    HIVE_REQUIRE_EXCEPTION( db->validate_pq_block_signature( *stripped, 0 ), "skip & skip_witness_signature", block_body_mismatch_exception );
+    db->validate_pq_block_signature( *stripped, database::skip_witness_signature );
+    // APIs still show who produced it (the signer named in the id), without the signature to check
+    BOOST_REQUIRE( stripped->get_producer_key() == witness_commitment );
+    require_failure( [&]{ stripped->get_signing_key(); }, "missing (pruned block)" );
+
+    BOOST_TEST_MESSAGE( "Restored from what pruning kept: byte for byte the produced block" );
+    const auto restored = stripped->create_with_pq_signatures_restored( pq_block->get_pq_signatures() );
+    BOOST_REQUIRE_EQUAL( restored->get_uncompressed_block_size(), pq_block->get_uncompressed_block_size() );
+    BOOST_REQUIRE( memcmp( restored->get_uncompressed_block().raw_bytes.get(), pq_block->get_uncompressed_block().raw_bytes.get(),
+                           restored->get_uncompressed_block_size() ) == 0 );
+    BOOST_REQUIRE( restored->get_signing_key() == witness_commitment );
+
+    BOOST_TEST_MESSAGE( "A copy with an altered signature has the same id: it is a bad copy, never a bad block" );
+    signed_block altered = pq_block->get_block();
+    {
+      pq_block_signature sig = *find_pq_block_signature( altered );
+      sig.signature.get< mldsa44_signature >().signature.data[ 100 ] ^= 1;
+      altered.extensions.erase( block_header_extensions( *find_pq_block_signature( altered ) ) );
+      altered.extensions.insert( block_header_extensions( sig ) );
+    }
+    const auto altered_block = full_block_type::create_from_signed_block( altered );
+    BOOST_REQUIRE( altered_block->get_block_id() == pq_block->get_block_id() );
+    require_bad_copy( [&]{ db->validate_pq_block_signature( *altered_block, 0 ); }, "is invalid" );
+
+    BOOST_TEST_MESSAGE( "Another key's signature cannot be passed off: the signer is part of the id" );
+    {
+      signed_block other = pq_block->get_block();
+      other.extensions.clear();
+      for( const auto& e : pq_block->get_block().extensions )
+        if( e.which() != block_header_extensions::tag< pq_block_signer >::value &&
+            e.which() != block_header_extensions::tag< pq_block_signature >::value )
+          other.extensions.insert( e );
+      other.extensions.insert( block_header_extensions( pq_block_signer{ pq_key_commitment( pq_key( "mallory" ) ) } ) );
+      BOOST_REQUIRE( full_block_type::create_from_signed_block( other )->get_block_id() != pq_block->get_block_id() );
+      // and keeping the signer while swapping in mallory's signature over the right digest is a bad copy
+      signed_block swapped = pq_block->get_block();
+      swapped.extensions.erase( block_header_extensions( *find_pq_block_signature( swapped ) ) );
+      swapped.extensions.insert( block_header_extensions( sign_pq_block( pq_block->get_digest(), pq_key( "mallory" ) ) ) );
+      const auto swapped_block = full_block_type::create_from_signed_block( swapped );
+      BOOST_REQUIRE( swapped_block->get_block_id() == pq_block->get_block_id() );
+      require_bad_copy( [&]{ db->validate_pq_block_signature( *swapped_block, 0 ); }, "is invalid" );
+    }
+
+    BOOST_TEST_MESSAGE( "A post-quantum signed block with a secp256k1 witness_signature is a bad block (that field is in the id)" );
+    {
+      signed_block both = pq_block->get_block();
+      both.witness_signature = init_account_priv_key.sign_compact( pq_block->get_digest() );
+      const auto both_block = full_block_type::create_from_signed_block( both );
+      BOOST_REQUIRE( both_block->get_block_id() != pq_block->get_block_id() );
+      require_failure( [&]{ db->validate_pq_block_signature( *both_block, 0 ); }, "has a secp256k1 witness_signature" );
+      try { db->validate_pq_block_signature( *both_block, 0 ); }
+      catch( const block_body_mismatch_exception& ) { BOOST_FAIL( "must not be a bad copy" ); }
+      catch( const fc::exception& ) {}
+    }
+
+    BOOST_TEST_MESSAGE( "Pushed through the normal path: the genuine block is accepted, a bad copy refused as bad copy" );
+    {
+      // pop back to below the post-quantum block, then push it again
+      while( db->head_block_num() >= pq_block->get_block_num() )
+        db->pop_block();
+      db->clear_pending();
+      require_bad_copy( [&]{ push_block( altered_block ); }, "is invalid" );
+      HIVE_REQUIRE_EXCEPTION( push_block( stripped ), "skip & skip_witness_signature", block_body_mismatch_exception );
+      push_block( pq_block );
+      BOOST_REQUIRE( db->head_block_id() == pq_block->get_block_id() );
+    }
+    generate_block();
+
+    BOOST_TEST_MESSAGE( "witness_set_properties is signed by the signing key itself: a post-quantum signature, registering it" );
+    {
+      witness_set_properties_operation op;
+      op.owner = HIVE_INIT_MINER_NAME;
+      op.props[ "key" ] = fc::raw::pack_to_vector( witness_commitment );
+      op.props[ "url" ] = fc::raw::pack_to_vector( std::string( "http://pq2.example" ) );
+      signed_transaction tx;
+      tx.set_expiration( db->head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION );
+      tx.operations.push_back( op );
+      register_pq_key( tx, witness_pq );
+      sign_pq( tx, witness_pq, db->get_chain_id(), pack() );
+      push_transaction( tx );
+      generate_block();
+      BOOST_REQUIRE( std::string( db->get_witness( HIVE_INIT_MINER_NAME ).url.c_str() ) == "http://pq2.example" );
+    }
+
+    BOOST_TEST_MESSAGE( "Back to a secp256k1 key: production goes on" );
+    witness_create( HIVE_INIT_MINER_NAME, init_account_priv_key, "http://pq.example", init_account_pub_key, HIVE_asset( 1000 ) );
+    generate_blocks( 2 * HIVE_MAX_WITNESSES );
+    BOOST_REQUIRE( db->get_witness( HIVE_INIT_MINER_NAME ).signing_key == init_account_pub_key );
     validate_database();
   }
   FC_LOG_AND_RETHROW()

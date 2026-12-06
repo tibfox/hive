@@ -121,6 +121,8 @@ void sync_block_writer::check_merkle_root( const full_block_type& full_block, ui
     // post-quantum signatures are outside the transaction merkle root: check them against pq_witness_root here too,
     // so an altered or pruned copy is refused the same way (block_body_mismatch_exception) before it enters fork_db
     _db.validate_pq_witness_root( full_block, skip );
+    // so is a post-quantum producer signature, which is not in the block id either
+    _db.validate_pq_block_signature( full_block, skip );
   }
 }
 

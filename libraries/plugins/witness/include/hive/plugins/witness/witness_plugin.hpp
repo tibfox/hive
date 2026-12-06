@@ -42,6 +42,7 @@ struct produce_block_data_t
   fc::time_point_sec next_slot_time;
   chain::account_name_type scheduled_witness;
   fc::ecc::private_key scheduled_private_key;
+  std::optional< hive::protocol::pq_private_key_type > scheduled_pq_private_key; ///< instead of scheduled_private_key
   block_production_condition condition;
   bool produce_in_next_slot;
 };
@@ -67,6 +68,9 @@ public:
   typedef std::map< hive::protocol::public_key_type, fc::ecc::private_key > t_signing_keys;
   void add_signing_key( const fc::ecc::private_key& key );
   const t_signing_keys& get_signing_keys() const;
+  /// post-quantum (ML-DSA-44) witness signing keys, by commitment
+  typedef std::map< hive::protocol::public_key_type, hive::protocol::pq_private_key_type > t_pq_signing_keys;
+  void add_pq_signing_key( const hive::protocol::pq_private_key_type& key );
 
   void enable_queen_mode(); // turned on when queen_plugin is active
   void disable_verbose_startup(); // unit tests don't need extra logging on startup

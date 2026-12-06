@@ -331,7 +331,8 @@ void fill_pending_queue(const fc::path &input_path, const bool read_only, uint32
       // replays (signatures of old blocks are not re-checked); only its pq_witness_root can no longer be verified
       std::shared_ptr<hive::chain::full_block_type> full_block = hive::chain::full_block_type::create_from_uncompressed_block_data(
         std::move(uncompressed_block->uncompressed_block_data), uncompressed_block->uncompressed_block_size);
-      if (hive::protocol::block_has_pq_signatures(full_block->get_block()))
+      if (hive::protocol::block_has_pq_signatures(full_block->get_block()) ||
+          hive::protocol::find_pq_block_signature(full_block->get_block_header()) != nullptr)
         full_block = full_block->create_with_pq_signatures_stripped();
       const auto& raw = full_block->get_uncompressed_block();
       uncompressed_block->uncompressed_block_size = raw.raw_size;

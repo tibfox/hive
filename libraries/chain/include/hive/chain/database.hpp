@@ -350,6 +350,8 @@ namespace chain {
 
       /// post-quantum key registry (PROTOTYPE, see hive/protocol/pq_signatures.hpp and database_pq.cpp)
       std::optional< fc::pq::mldsa44::public_key_data > find_pq_public_key( const hive::protocol::public_key_type& commitment )const;
+      /// any registered post-quantum key (signing or memo) by commitment
+      std::optional< hive::protocol::pq_public_key > find_any_pq_public_key( const hive::protocol::public_key_type& commitment )const;
       /// stores the keys trx registers (pq_key_registration_extension); applied regardless of skip flags
       void register_pq_public_keys( const signed_transaction& trx );
       /// checks the post-quantum signatures of a transaction that name registered keys, adds their commitments
@@ -357,6 +359,8 @@ namespace chain {
                                             flat_set< hive::protocol::public_key_type >& signature_keys )const;
       /// checks the pq_witness_root header extension against the block's post-quantum signatures
       void validate_pq_witness_root( const full_block_type& full_block, uint32_t skip )const;
+      /// checks the producer's post-quantum signature as part of the copy (block_body_mismatch_exception if bad)
+      void validate_pq_block_signature( const full_block_type& full_block, uint32_t skip )const;
 
     private:
 

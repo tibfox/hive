@@ -88,6 +88,7 @@ class witness_plugin_impl
     uint32_t _production_skip_flags           = chain::database::skip_nothing;
 
     witness_plugin::t_signing_keys     _private_keys;
+    witness_plugin::t_pq_signing_keys  _pq_private_keys;
     witness_plugin::t_witnesses        _witnesses;
     boost::asio::system_timer        _timer;
 
@@ -277,7 +278,8 @@ class witness_plugin_impl
             continue;
           }
           auto private_key_itr = _private_keys.find(*scheduled_key);
-          if (private_key_itr != _private_keys.end())
+          auto pq_private_key_itr = _pq_private_keys.find(*scheduled_key);
+          if (private_key_itr != _private_keys.end() || pq_private_key_itr != _pq_private_keys.end())
           {
             // we're on the schedule and we have the keys required to generate the fast confirm op.
             if (_enable_fast_confirm.load(std::memory_order_relaxed))
@@ -296,10 +298,24 @@ class witness_plugin_impl
               tx.set_expiration(_db.head_block_time() + HIVE_MAX_TIME_UNTIL_EXPIRATION/2);
               tx.operations.push_back( op );
 
-              full_transaction_ptr full_transaction = full_transaction_type::create_from_transaction( tx, hive::protocol::pack_type::hf26 );
-              std::vector< hive::protocol::private_key_type > keys;
-              keys.emplace_back( private_key_itr->second );
-              full_transaction->sign_transaction( keys, _db.get_chain_id(), hive::protocol::pack_type::hf26 );
+              full_transaction_ptr full_transaction;
+              if( pq_private_key_itr != _pq_private_keys.end() )
+              {
+                // signed by the post-quantum signing key; it carries the public key unless the registry has it
+                signed_transaction stx;
+                (transaction&)stx = tx;
+                if( !_db.find_pq_public_key( pq_private_key_itr->first ) )
+                  hive::protocol::register_pq_key( stx, pq_private_key_itr->second );
+                hive::protocol::sign_pq( stx, pq_private_key_itr->second, _db.get_chain_id(), hive::protocol::pack_type::hf26 );
+                full_transaction = full_transaction_type::create_from_signed_transaction( stx, hive::protocol::pack_type::hf26, false );
+              }
+              else
+              {
+                full_transaction = full_transaction_type::create_from_transaction( tx, hive::protocol::pack_type::hf26 );
+                std::vector< hive::protocol::private_key_type > keys;
+                keys.emplace_back( private_key_itr->second );
+                full_transaction->sign_transaction( keys, _db.get_chain_id(), hive::protocol::pack_type::hf26 );
+              }
 
               //ilog("Broadcasting fast-confirm transaction for ${witness_name}, block #${block_num}", (witness_name)("block_num", note.block_num));
               uint32_t skip = _db.get_node_skip_flags();
@@ -338,6 +354,7 @@ class witness_plugin_impl
     }
     chain::account_name_type scheduled_witness;
     fc::ecc::private_key private_key;
+    std::optional< hive::protocol::pq_private_key_type > pq_private_key;
 
     // immediately invoked lambda returning block_production_condition
     block_production_condition condition = [&]()
@@ -357,12 +374,16 @@ class witness_plugin_impl
 
       const chain::public_key_type& scheduled_key = _db.get< chain::witness_object, chain::by_name >( scheduled_witness ).signing_key;
       auto private_key_itr = _private_keys.find( scheduled_key );
-      if( private_key_itr == _private_keys.end() )
+      auto pq_private_key_itr = _pq_private_keys.find( scheduled_key );
+      if( private_key_itr != _private_keys.end() )
+        private_key = private_key_itr->second;
+      else if( pq_private_key_itr != _pq_private_keys.end() )
+        pq_private_key = pq_private_key_itr->second;
+      else
       {
         ilog( "Won't produce block because I don't have the private key for ${scheduled_key}", ( scheduled_key ) );
         return block_production_condition::no_private_key;
       }
-      private_key = private_key_itr->second;
 
       uint32_t prate = _db.witness_participation_rate();
       if( prate < _required_witness_participation )
@@ -381,6 +402,7 @@ class witness_plugin_impl
       produce_block_data.next_slot_time = time;
       produce_block_data.scheduled_witness = std::move( scheduled_witness );
       produce_block_data.scheduled_private_key = private_key;
+      produce_block_data.scheduled_pq_private_key = pq_private_key;
       produce_block_data.condition = condition;
       produce_block_data.produce_in_next_slot = condition == block_production_condition::produced;
     }
@@ -531,6 +553,23 @@ class witness_plugin_impl
 
     const auto generate_block_ctrl = std::make_shared< witness_generate_block_flow_control >( data.next_slot_time,
       data.scheduled_witness, data.scheduled_private_key, _production_skip_flags, theApp );
+    if( data.scheduled_pq_private_key )
+      generate_block_ctrl->set_pq_block_signing_private_key( *data.scheduled_pq_private_key );
+    generate_block_ctrl->set_signing_key_finder( [this]( const chain::public_key_type& key, fc::ecc::private_key& ecc,
+                                                         std::optional< hive::protocol::pq_private_key_type >& pq )
+    {
+      if( auto it = _private_keys.find( key ); it != _private_keys.end() )
+      {
+        ecc = it->second;
+        return true;
+      }
+      if( auto it = _pq_private_keys.find( key ); it != _pq_private_keys.end() )
+      {
+        pq = it->second;
+        return true;
+      }
+      return false;
+    } );
 #ifdef IS_TEST_NET
     if( _verbose_startup )
       ilog( "Pushing block production request to queue" );
@@ -582,6 +621,11 @@ void witness_plugin::add_signing_key( const fc::ecc::private_key& key )
   my->update_produce_block_data( my->_db.get_slot_time( 1 ) );
 }
 
+void witness_plugin::add_pq_signing_key( const hive::protocol::pq_private_key_type& key )
+{
+  my->_pq_private_keys[ hive::protocol::pq_key_commitment( key ) ] = key;
+}
+
 const witness_plugin::t_signing_keys& witness_plugin::get_signing_keys() const
 {
   return my->_private_keys;
@@ -620,7 +664,7 @@ void witness_plugin::set_program_options(
     ( "required-participation", bpo::value< uint32_t >()->default_value( DEFAULT_WITNESS_PARTICIPATION ), "Percent of witnesses (0-99) that must be participating in order to produce blocks" )
     ( "witness,w", bpo::value<vector<string>>()->composing()->multitoken(),
       ( "name of witness controlled by this node (e.g. " + witness_id_example + " )" ).c_str() )
-    ( "private-key", bpo::value<vector<string>>()->composing()->multitoken(), "WIF PRIVATE KEY to be used by one or more witnesses or miners" )
+    ( "private-key", bpo::value<vector<string>>()->composing()->multitoken(), "WIF PRIVATE KEY to be used by one or more witnesses or miners (or a post-quantum signing key, PQMLDSA44_...)" )
     ;
   cli.add_options()
     ( "enable-stale-production", bpo::bool_switch()->default_value( false ), "Enable block production, even if the chain is stale." )
@@ -641,6 +685,15 @@ void witness_plugin::plugin_initialize(const boost::program_options::variables_m
     const std::vector<std::string> keys = options["private-key"].as<std::vector<std::string>>();
     for (const std::string& wif_key : keys )
     {
+      // a post-quantum signing key (as cli_wallet prints it): PQMLDSA44_ followed by the 32-byte seed in hex
+      static const std::string pq_prefix( "PQMLDSA44_" );
+      if( wif_key.rfind( pq_prefix, 0 ) == 0 )
+      {
+        FC_ASSERT( wif_key.size() == pq_prefix.size() + 64, "unable to parse post-quantum private key" );
+        const hive::protocol::pq_private_key_type pq_key( wif_key.substr( pq_prefix.size() ) );
+        my->_pq_private_keys[ hive::protocol::pq_key_commitment( pq_key ) ] = pq_key;
+        continue;
+      }
       fc::optional<fc::ecc::private_key> private_key = fc::ecc::private_key::wif_to_key(wif_key);
       FC_ASSERT( private_key.valid(), "unable to parse private key" );
       my->_private_keys[private_key->get_public_key()] = *private_key;
@@ -664,7 +717,7 @@ void witness_plugin::plugin_initialize(const boost::program_options::variables_m
     [&]( const chain::block_notification& note ){ my->on_finish_push_block( note ); }, *this, 0 );
 
   //if a producing witness, allow up to 1/3 of the block interval for writing blocks/transactions (2x a normal node)
-  if( my->_witnesses.size() && my->_private_keys.size() )
+  if( my->_witnesses.size() && ( my->_private_keys.size() || my->_pq_private_keys.size() ) )
     my->_chain_plugin.set_write_lock_hold_time( HIVE_BLOCK_INTERVAL * 1000 / 3 ); // units = milliseconds
 } FC_LOG_AND_RETHROW() }
 

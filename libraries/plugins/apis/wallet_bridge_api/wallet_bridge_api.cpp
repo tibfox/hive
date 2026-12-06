@@ -61,6 +61,8 @@ class wallet_bridge_api_impl
         (find_rc_accounts)
         (list_rc_accounts)
         (list_rc_direct_delegations)
+  (find_pq_public_keys)
+  (verify_signatures)
     )
 
     chain::chain_plugin&                                            _chain;
@@ -562,6 +564,30 @@ DEFINE_API_IMPL( wallet_bridge_api_impl, is_known_transaction )
   return _database_api->is_known_transaction({id}).is_known;
 }
 
+DEFINE_API_IMPL( wallet_bridge_api_impl, find_pq_public_keys )
+{
+  FC_ASSERT( _database_api, "database_api_plugin not enabled." );
+  verify_args( args, 1 );
+  FC_ASSERT( args.get_array().at(0).is_array(), "find_pq_public_keys needs at least one argument" );
+  const auto arguments = args.get_array().at(0).get_array();
+  FC_ASSERT( arguments.size() >= 1 && arguments.size() <= 2, "find_pq_public_keys takes commitments and optionally include_public_keys" );
+  database_api::find_pq_public_keys_args a;
+  a.keys = arguments.at(0).as< std::vector< protocol::public_key_type > >();
+  if( arguments.size() == 2 )
+    a.include_public_keys = arguments.at(1).as_bool();
+  return _database_api->find_pq_public_keys( a );
+}
+
+DEFINE_API_IMPL( wallet_bridge_api_impl, verify_signatures )
+{
+  FC_ASSERT( _database_api, "database_api_plugin not enabled." );
+  verify_args( args, 1 );
+  FC_ASSERT( args.get_array().at(0).is_array(), "verify_signatures needs at least one argument" );
+  const auto arguments = args.get_array().at(0);
+  verify_args( arguments, 1 );
+  return _database_api->verify_signatures( arguments.get_array().at(0).as< database_api::verify_signatures_args >() );
+}
+
 DEFINE_API_IMPL( wallet_bridge_api_impl, list_proposal_votes )
 {
   FC_ASSERT( _database_api, "database_api_plugin not enabled." );
@@ -737,6 +763,8 @@ DEFINE_READ_APIS(
   (find_rc_accounts)
   (list_rc_accounts)
   (list_rc_direct_delegations)
+  (find_pq_public_keys)
+  (verify_signatures)
 )
 
 } } } // hive::plugins::wallet_bridge_api

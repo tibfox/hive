@@ -39,10 +39,8 @@ void block_producer::_generate_block( chain::generate_block_flow_control* genera
   string scheduled_witness = _db.get_scheduled_witness( slot_num );
   FC_ASSERT( scheduled_witness == witness_owner );
 
-  const auto& witness_obj = _db.get_witness( witness_owner );
-
-  if( !(skip & chain::database::skip_witness_signature) )
-    FC_ASSERT( witness_obj.signing_key == block_signing_private_key.get_public_key() );
+  // read with the pending transactions applied; apply_pending_transactions() replaces it with the key at the head
+  _head_signing_key = _db.get_witness( witness_owner ).signing_key;
 
   chain::signed_block_header pending_block_header;
 
@@ -64,10 +62,34 @@ void block_producer::_generate_block( chain::generate_block_flow_control* genera
   // However, the push_block() call below will re-create the
   // _pending_tx_session.
 
-  const fc::ecc::private_key* signer = (skip & chain::database::skip_witness_signature) ? nullptr : &block_signing_private_key;
+  // The block is checked against the witness's signing key at the head, before the block's own transactions. The key
+  // chosen in advance may be another one when a pending transaction (now in this block) changes it: then sign with
+  // the key the head has, if this producer holds it.
+  const bool sign = !(skip & chain::database::skip_witness_signature);
+  fc::ecc::private_key ecc_key = block_signing_private_key;
+  std::optional< hive::protocol::pq_private_key_type > pq_key = generate_block_ctrl->get_pq_block_signing_private_key();
+  auto signs_with_head_key = [&]()
+  {
+    return pq_key ? hive::protocol::pq_key_commitment( *pq_key ) == _head_signing_key
+                  : chain::public_key_type( ecc_key.get_public_key() ) == _head_signing_key;
+  };
+  if( sign && !signs_with_head_key() && generate_block_ctrl->get_signing_key_finder() )
+  {
+    fc::ecc::private_key found_ecc;
+    std::optional< hive::protocol::pq_private_key_type > found_pq;
+    if( generate_block_ctrl->get_signing_key_finder()( _head_signing_key, found_ecc, found_pq ) )
+    {
+      ecc_key = found_ecc;
+      pq_key = found_pq;
+    }
+  }
+  if( sign )
+    FC_ASSERT( signs_with_head_key(), "No private key for ${w}'s signing key ${k}", ("w", witness_owner)("k", _head_signing_key) );
+  const fc::ecc::private_key* signer = sign && !pq_key ? &ecc_key : nullptr;
+  const hive::protocol::pq_private_key_type* pq_signer = sign && pq_key ? &*pq_key : nullptr;
 
   std::shared_ptr<hive::chain::full_block_type> full_pending_block = 
-    hive::chain::full_block_type::create_from_block_header_and_transactions(pending_block_header, full_transactions, signer);
+    hive::chain::full_block_type::create_from_block_header_and_transactions(pending_block_header, full_transactions, signer, pq_signer);
 
   // TODO:  Move this to _push_block() so session is restored.
   if( !(skip & chain::database::skip_block_size_check) )
@@ -154,6 +176,8 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
   //
   auto& _pending_tx_session = _db.pending_transaction_session();
   _pending_tx_session.reset();
+  // the state is the head's now: the witness's signing key here is the one the block is checked against
+  _head_signing_key = _db.get_witness( witness_owner ).signing_key;
   _pending_tx_session.emplace( _db.start_undo_session(), _db.start_undo_session() );
 
   /// modify current witness so transaction evaluators can know who included the transaction

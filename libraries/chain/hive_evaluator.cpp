@@ -3,6 +3,7 @@
 #include <hive/protocol/fixed_string.hpp>
 
 #include <hive/chain/hive_evaluator.hpp>
+#include <hive/protocol/pq_signatures.hpp>
 #include <hive/chain/database.hpp>
 #include <hive/chain/database_virtual_operations.hpp>
 #include <hive/chain/custom_operation_interpreter.hpp>
@@ -93,9 +94,21 @@ void copy_legacy_chain_properties( chain_properties& dest, const legacy_chain_pr
   dest.hbd_interest_rate = src.hbd_interest_rate;
 }
 
+namespace
+{
+  /// a post-quantum memo key cannot sign blocks (checked from the hardfork on: earlier blocks are not re-judged)
+  void check_witness_signing_key( const database& db, const public_key_type& key )
+  {
+    if( db.has_hardfork( HIVE_HARDFORK_1_29_PQ_SIGNATURES ) )
+      FC_ASSERT( !hive::protocol::is_pq_memo_key_commitment( key ),
+        "A post-quantum memo key cannot be a witness signing key", ("key", key) );
+  }
+}
+
 void witness_update_evaluator::do_apply( const witness_update_operation& o )
 {
   _db.get_account( o.owner ); // verify owner exists
+  check_witness_signing_key( _db, o.block_signing_key );
 
   if ( _db.has_hardfork( HIVE_HARDFORK_0_14__410 ) )
   {
@@ -200,7 +213,10 @@ void witness_set_properties_evaluator::do_apply( const witness_set_properties_op
   itr = o.props.find( "new_signing_key" );
   flags.key_changed = itr != o.props.end();
   if( flags.key_changed )
+  {
     fc::raw::unpack_from_vector( itr->second, signing_key );
+    check_witness_signing_key( _db, signing_key );
+  }
 
   itr = o.props.find( "sbd_exchange_rate" );
   if(itr == o.props.end() && _db.has_hardfork(HIVE_HARDFORK_1_24))

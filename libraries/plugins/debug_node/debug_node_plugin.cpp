@@ -360,6 +360,11 @@ void debug_node_plugin::debug_set_vest_price( const VEST_price& new_price,
   ilog( "Final price=${p}", ( "p", dgpo.get_vesting_share_price() ) );
 }
 
+void debug_node_plugin::add_pq_signing_key( const hive::protocol::pq_private_key_type& key )
+{
+  _pq_private_keys[ hive::protocol::pq_key_commitment( key ) ] = key;
+}
+
 uint32_t debug_node_plugin::debug_generate_blocks( fc::optional<fc::ecc::private_key> debug_private_key,
   uint32_t count, uint32_t skip, uint32_t miss_blocks, bool immediate_generation, bool skip_tx_reapplication )
 {
@@ -391,7 +396,12 @@ uint32_t debug_node_plugin::debug_generate_blocks( fc::optional<fc::ecc::private
     chain::public_key_type scheduled_key = scheduled_witness.signing_key;
     witness::witness_plugin::t_signing_keys::const_iterator it;
     fc::ecc::private_key private_key;
-    if( scheduled_key == debug_public_key )
+    std::optional< protocol::pq_private_key_type > pq_private_key;
+    if( auto pq_it = _pq_private_keys.find( scheduled_key ); pq_it != _pq_private_keys.end() )
+    {
+      pq_private_key = pq_it->second;
+    }
+    else if( scheduled_key == debug_public_key )
     {
       private_key = *debug_private_key;
     }
@@ -408,6 +418,29 @@ uint32_t debug_node_plugin::debug_generate_blocks( fc::optional<fc::ecc::private
 
     auto generate_block_ctrl = std::make_shared< detail::debug_generate_block_flow_control >( scheduled_time,
       scheduled_witness_name, private_key, skip, logging, skip_tx_reapplication );
+    if( pq_private_key )
+      generate_block_ctrl->set_pq_block_signing_private_key( *pq_private_key );
+    generate_block_ctrl->set_signing_key_finder( [=, this]( const chain::public_key_type& key, fc::ecc::private_key& ecc,
+                                                            std::optional< protocol::pq_private_key_type >& pq )
+    {
+      if( auto it = _pq_private_keys.find( key ); it != _pq_private_keys.end() )
+      {
+        pq = it->second;
+        return true;
+      }
+      if( debug_private_key.valid() && key == debug_public_key )
+      {
+        ecc = *debug_private_key;
+        return true;
+      }
+      if( signing_keys )
+        if( auto it = signing_keys->find( key ); it != signing_keys->end() )
+        {
+          ecc = it->second;
+          return true;
+        }
+      return false;
+    } );
 
     if( immediate_generation ) // use this mode when called from debug node API (it takes write lock) - also in most unit tests
     {

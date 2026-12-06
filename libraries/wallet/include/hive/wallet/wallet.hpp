@@ -226,6 +226,34 @@ class wallet_api
       */
     pair<public_key_type,string>  get_pq_twin_private_key( const string& wif_key )const;
 
+    /** Derives a post-quantum memo key (ML-KEM-768) from the Master Password (PROTOTYPE).
+      *
+      * Import it with import_key and make its commitment the memo key with update_account_memo_key (which also puts
+      * the public key on chain); memos to the account are then encrypted with ML-KEM-768.
+      *
+      * @return memo key commitment and the private key text (PQMLKEM768_ + hex seed)
+      */
+    pair<public_key_type,string>  get_pq_memo_private_key_from_password( const string& account, const string& password )const;
+
+    /** Derives the post-quantum memo key "twin" of an existing secp256k1 memo key (PROTOTYPE).
+      *
+      * @return memo key commitment and the private key text (PQMLKEM768_ + hex seed)
+      */
+    pair<public_key_type,string>  get_pq_memo_twin_private_key( const string& wif_key )const;
+
+    /** Signs a message with a key in the wallet (log in with Hive, proof of account ownership).
+      *
+      * The digest is sha256( message ). A secp256k1 key gives the usual 65-byte compact signature (hex); a
+      * post-quantum key gives a post-quantum message signature with the public key included (hex).
+      */
+    string sign_message( public_key_type key, const string& message )const;
+
+    /** Checks on the node that signature over message satisfies the owner, active or posting authority of account.
+      *
+      * Accepts both secp256k1 and post-quantum signatures (as sign_message makes them).
+      */
+    bool verify_message( const string& account, const string& level, const string& message, const string& signature )const;
+
     /** Returns transaction of a given ID.
       *
       * @param trx_id transaction ID
@@ -381,7 +409,8 @@ class wallet_api
 
     /** Imports a WIF Private Key into the wallet to be used to sign transactions by an account.
       *
-      * Also accepts a post-quantum private key (PQMLDSA44_ + hex seed, see get_pq_private_key_from_password).
+      * Also accepts a post-quantum private key (PQMLDSA44_ + hex seed, see get_pq_private_key_from_password) and a
+      * post-quantum memo key (PQMLKEM768_ + hex seed, see get_pq_memo_private_key_from_password).
       *
       * example: import_key 5KQwrPbwdL6PhXujxW37FSSQZ1JiwsST4cqQzDeyXtP79zkvFD3
       *
@@ -1520,6 +1549,10 @@ FC_API( hive::wallet::wallet_api,
       (get_private_key_from_password)
       (get_pq_private_key_from_password)
       (get_pq_twin_private_key)
+      (get_pq_memo_private_key_from_password)
+      (get_pq_memo_twin_private_key)
+      (sign_message)
+      (verify_message)
       (normalize_brain_key)
 
       /// query api

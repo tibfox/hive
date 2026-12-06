@@ -14,7 +14,9 @@ typedef static_variant<
       version,
       hardfork_version_vote,
       state_stamp,
-      pq_witness_root
+      pq_witness_root,
+      pq_block_signer,
+      pq_block_signature
     > legacy_block_header_extensions;
 
 typedef vector< legacy_block_header_extensions > legacy_block_header_extensions_type;

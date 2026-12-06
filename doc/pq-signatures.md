@@ -20,6 +20,7 @@ This proposal adds post-quantum signatures in a way that changes as little as po
 - The 1,312-byte public key travels **once**: the first transaction a key signs registers it in chain state, later ones name it by its 33-byte commitment.
 - Signature bytes count **a quarter** toward the block size limit, the transaction size limit and RC (block "weight").
 - Each valid signature adds its key commitment to the set of signature keys next to the keys recovered from secp256k1 signatures. **Authority evaluation is untouched**, so multisig, hybrid (ECDSA + post-quantum) and account authorities all work as they are.
+- **Every other use of keys gets the same treatment** (section 5.8): signed messages ("log in with Hive"), encrypted memos (ML-KEM-768), witness block signing, account creation and recovery. Each signature use has its own context string, so a signature made for one can never pass for another. The JavaScript library hive-js does all of it too, byte for byte compatible with hived and cli_wallet.
 
 With all of that, **permanent chain growth stays at today's level** even if every transaction is post-quantum signed (section 6.1). The prototype implements phase 1 in hived and fc plus the vendored `mldsa-native` library, whose C code is machine-checked with CBMC. Its unit tests run on a testnet chain (section 11).
 
@@ -40,7 +41,7 @@ Goals:
 4. Reuse Hive's authority model (weights, thresholds, account authorities) as it is.
 5. Leave room for more schemes later without another format change.
 
-Non-goals for phase 1: quantum-safe witness block signing, quantum-safe memo encryption and the secp256k1 sunset. These are phases 2 and 3 (section 8).
+Non-goals for phase 1: the secp256k1 sunset and the account recovery hardening (phases 2 and 3, section 8). Witness block signing and memo encryption, first planned for phase 2, are prototyped too (section 5.8) and could ship with phase 1.
 
 ## 4. Choice of scheme
 
@@ -184,6 +185,52 @@ The prototype includes two derivations so all wallets produce the same keys:
 
 The ML-DSA private key is the 32-byte FIPS 204 seed, the same size as a secp256k1 secret, so WIF-style export, Keychain storage and QR codes keep their size.
 
+### 5.8 The other uses of keys
+
+A key does more than sign transactions. Each use below works with post-quantum keys in the prototype, and each keeps working with secp256k1 keys exactly as before.
+
+| Use | secp256k1 today | Post-quantum (prototype) | Where |
+|---|---|---|---|
+| Transactions | ECDSA, key recovered | ML-DSA-44, context `hive-transaction-v1` (5.2 to 5.5) | consensus |
+| Messages: log in with Hive, proof of ownership | ECDSA over `sha256(message)`, key recovered | `pq_message_signature`, context `hive-message-v1` | APIs, wallets |
+| Encrypted memos | ECDH between the two memo keys | ML-KEM-768 to the recipient's memo key | wallets; key registry in consensus |
+| Witness block signing | ECDSA `witness_signature` | `pq_block_signer` + `pq_block_signature`, context `hive-block-v1` | consensus |
+| Account creation, key changes, recovery, recovery account change | ECDSA | unchanged operations, post-quantum keys in the authorities | consensus, nothing new |
+
+**Messages.** A message signature names its signer by commitment and can carry the 1,312-byte public key: 3,768 bytes with the key, 2,455 without. With the key it verifies without a node and for a key that is not registered yet; without it the verifier looks the key up in the registry. As text it is the hex of its binary form, like a secp256k1 signature. `database_api.verify_signatures` takes post-quantum signatures in a new `pq_signatures` field next to `signatures`, so "does this signature satisfy alice's posting authority?" works for both kinds and for mixed authorities. cli_wallet has `sign_message` and `verify_message`; hive-js has `auth.signMessage` / `auth.verifyMessage`. The digest is `sha256(message)` for both kinds, as Keychain does it today.
+
+**Encrypted memos.** A memo key can be the commitment (tag `0x20`) of an ML-KEM-768 (FIPS 203) key. Its 1,184-byte public key goes into the key registry with the transaction that makes it the memo key. That registration needs no proof of possession (a KEM key cannot sign); the registry is content-addressed, so an entry can only ever match its own commitment. A memo to such a key keeps today's text form and field layout (`#` + base58 of `from`, `to`, `nonce`, `check`, `encrypted`), so old wallets still parse it and show it unchanged. `encrypted` holds:
+
+```
+ML-KEM ciphertext (1,088 B) || sender copy (32 B) || AES-256-CBC ciphertext
+shared      = SHA-512( "hive-memo-mlkem768-v1" || ss || ciphertext || from || to )
+AES key, IV and check from (nonce, shared) exactly as for today's memos
+sender copy = ss XOR SHA-256( "hive-memo-mlkem768-sender-v1" || sender secret || nonce || ciphertext )
+```
+
+The sender copy lets the sender read their own memo, as ECDH does today. The sender secret is the private key behind `from`, the sender's memo key of either kind. Every combination works:
+
+| Sender's memo key | Recipient's memo key | Memo |
+|---|---|---|
+| secp256k1 | secp256k1 | as today |
+| either | post-quantum | ML-KEM-768 to the recipient |
+| post-quantum | secp256k1 | today's ECDH memo, with a secp256k1 *companion key* derived from the sender's seed |
+
+A post-quantum memo is about 1,650 characters plus the text, so with the 2,048-character memo limit it holds **about 285 bytes of text** (open question 8). Memos stay unauthenticated encryption, as today: the signed transfer protects them, not the memo itself. Memo keys come from the master password (`SHA-256("hive-pq-mlkem768-password-v1" || account || "memo" || password)`) or as the twin of the secp256k1 memo key; FIPS 203 key generation takes `SHA-512("hive-pq-mlkem768-keygen-v1" || seed)`.
+
+**Witness block signing.** A witness signing key can be an ML-DSA-44 commitment (`witness_update` or `witness_set_properties`; a memo key commitment is refused). Its blocks carry two header extensions:
+
+- `pq_block_signer { key }`, 34 bytes, part of the block digest and the block id;
+- `pq_block_signature { public key, signature }`, 3,735 bytes, **left out of the digest and the block id**, like the transaction signatures. `witness_signature` is all zero.
+
+The signature carries the public key, so any node checks it in the worker threads without state, as it does for secp256k1 today. Because the signer is in the id, a copy whose signature is changed, missing or by another key is a bad copy (`block_body_mismatch_exception`: fetch it again elsewhere), never a bad block. The block keeps its id when the signature is pruned (`block-log-pq-signature-retention` and `compress_block_log` drop it together with the transaction signatures). A pruned block applies only without signature checks (replay, below a checkpoint), as in 5.5. The signature does not count toward the block weight: it is fixed overhead per block, and a block and its pruned copy must weigh the same. Cost if every witness switches: ~107 MB/day of prunable data, ~1 MB/day permanent. The witness plugin takes post-quantum keys in `private-key` (`PQMLDSA44_...`) and also signs fast-confirm transactions with them. A block is checked against the witness's key in the state before the block, so when the block carries the key change itself, the producer signs it with the old key.
+
+**Accounts.** Creating an account with post-quantum keys only, changing keys, account recovery (`request_account_recovery`, `recover_account` signed with the old and the new owner key) and `change_recovery_account` need no new rules: post-quantum keys are ordinary members of authorities. The unit tests run that whole lifecycle with post-quantum keys only.
+
+**Serialization.** Libraries like hive-js sign the legacy serialization (assets as `"1.000 HIVE"`), hived first tries a transaction from JSON in the HF26 serialization and, on an authority failure, again in the legacy one. A post-quantum signature that does not verify, or names an unknown key, is therefore an authority failure (`transaction_auth_exception`), just like a secp256k1 signature that recovers the wrong key. Found by the end-to-end test: a post-quantum transfer from hive-js failed until then, while votes and posts (no assets, the same bytes in both serializations) passed.
+
+**Libraries.** hive-js (the `pq-signatures` branch of a clone) has all of the above: keys and derivations, commitments in every key field, the transaction extensions (binary and JSON), `signTransaction` with both kinds of keys, automatic key registration in `broadcast.send`, messages, memos, and the two API calls. It uses `@noble/post-quantum` (audited, MIT), bundled so it runs with hive-js's Babel 6 / webpack 1 toolchain and in Node.js 18. Its tests include known answers from hived's C libraries; the end-to-end test has cli_wallet and hive-js exchange memos and produce byte-identical message signatures.
+
 ## 6. Costs
 
 ### 6.1 Size and throughput (the real cost)
@@ -236,6 +283,10 @@ ML-DSA-44 verification (~68 µs portable C) costs about the same as secp256k1 pu
 | RC: weight as history bytes, signer verification time, persistent state for registrations; replay-consistent | done |
 | APIs: `verify_authority` and `get_required_signatures` count signatures by registered keys; `database_api.find_pq_public_keys` | done |
 | cli_wallet: `get_pq_private_key_from_password`, `get_pq_twin_private_key`, `import_key` of post-quantum keys, automatic signing and registration | done |
+| messages: `pq_message_signature`, `database_api.verify_signatures` with `pq_signatures`, cli_wallet `sign_message` / `verify_message` | done |
+| memos: fc ML-KEM-768 (vendored mlkem-native v2.1.0), memo key commitments in the registry, `crypto_memo` encrypt/decrypt, cli_wallet memo keys and memos in every combination, `find_pq_public_keys` returns public keys | done |
+| witness block signing: `pq_block_signer` / `pq_block_signature`, digest and id without the signature, bad-copy rule, pruning, witness plugin and debug node keys, fast confirm | done |
+| hive-js: keys, serialization, signing, registration, messages, memos, API calls | done (separate repository) |
 | unit tests (`pq_signature_tests` 9, `pq_block_tests` 2, `pq_pruning_tests` 1 cases) | done, see section 11 |
 | beekeeper, wax, Keychain and other wallets | todo, outside the hived repository |
 | JSON schema / HAF / hivemind handling of the new extensions | todo, outside the hived repository |
@@ -256,8 +307,7 @@ Post-quantum transaction signatures accepted. Wallets (Keychain, HiveSigner, Hiv
 
 ### 8.3 Phase 2: hardfork B
 
-- **Witness block signing**: a post-quantum signature in a block header extension, excluded from the signed header digest in the same way as in 5.2. Witnesses must move first, since a forged block signature attacks the whole chain.
-- **Memos**: ML-KEM-768 (FIPS 203) key encapsulation for encrypted memos, with a post-quantum `memo_key` commitment and the 1,184-byte ML-KEM public key published once (for example in an account extension or a registry).
+- **Witness block signing** and **memos** are prototyped (section 5.8) and could move into phase 1. Witnesses should switch first, since a forged block signature attacks the whole chain.
 - **Account recovery**: today a recovery proves ownership with any owner key from the last 30 days. Once secp256k1 is broken, an attacker can derive old owner keys too. Rule: if the account's current owner authority contains a post-quantum key, recovery must be signed with a post-quantum key.
 - **Magi / VSC and other layer-2s** need the same work for their own keys (Magi's BLS witness signatures are also quantum-vulnerable).
 
@@ -275,7 +325,10 @@ Post-quantum transaction signatures accepted. Wallets (Keychain, HiveSigner, Hiv
 - **Consensus determinism**: ML-DSA verification is integer arithmetic. The vendored library's C code comes with CBMC proofs ruling out out-of-bounds memory accesses and integer overflows, and it is tested against the Wycheproof ML-DSA vectors upstream.
 - **Denial of service**: verification cost is bounded by the transaction size limit and the 16-signature cap; pending transactions count post-quantum signatures against the existing cap.
 - **Pre-registration (phase 0) is safe**: no one can produce a valid post-quantum signature before phase 1, and every node rejects the extension before then.
-- **Supply chain**: the library is vendored at a tagged release (v2.1.0), unmodified, in a single compilation unit without the randomized API (no RNG dependency in consensus code).
+- **Supply chain**: the libraries are vendored at tagged releases (mldsa-native v2.1.0, mlkem-native v2.1.0), unmodified, each in a single compilation unit without the randomized API (no RNG dependency in consensus code).
+- **Context strings**: transaction, message and block signatures use the FIPS 204 contexts `hive-transaction-v1`, `hive-message-v1` and `hive-block-v1`. A signature for one use never verifies for another, even over the same 32 bytes (tested both ways). With secp256k1 today, an ECDSA signature over `sha256(chain_id || transaction)` is a valid transaction signature whatever it was asked for, so a wallet that signs arbitrary buffers can be tricked into signing a transaction; with context strings that cannot happen.
+- **Parts of a block outside its id** (transaction signatures, the producer's post-quantum signature): everything wrong with them is a bad copy, so a peer cannot get a genuine block marked invalid by tampering with them. The producer key itself is in the id.
+- **Memos already on chain** cannot be protected after the fact; the earlier the memo scheme ships, the fewer memos are exposed.
 
 ## 10. Open questions
 
@@ -286,6 +339,9 @@ Post-quantum transaction signatures accepted. Wallets (Keychain, HiveSigner, Hiv
 5. **Dormant accounts at the sunset**: freeze forever, or allow a password-proof rescue indefinitely? What about accounts with balances but random keys?
 6. **Sunset date**: tie it to NIST's 2035 "disallowed" date, or to an observed quantum milestone?
 7. **Hardware wallets**: Ledger-class devices have little RAM and the ML-DSA-44 expanded secret key alone is 2.5 KB. Signing on such devices needs memory-optimised implementations and vendor work; this needs checking with Ledger app maintainers.
+8. **Memo size**: a post-quantum memo holds about 285 bytes of text under the 2,048-character memo limit. Raise the limit for memos to post-quantum keys, use ML-KEM-512 (~600 bytes of text, NIST category 1), or accept it (most encrypted memos are short)?
+9. **Hybrid memo encryption**: ML-KEM-768 alone, as prototyped, or combined with ECDH like TLS does (secure if either holds), at the cost of a second key in the memo key commitment?
+10. **Message signing standard**: Keychain, HiveSigner and HiveAuth need to agree on the post-quantum `signBuffer` format (prototype: hex of `pq_message_signature` over `sha256(message)`).
 
 ## 11. Prototype: how to build and test
 
@@ -304,6 +360,11 @@ See `README.md` for the exact commands. Unit tests added in `tests/unit/tests/pq
 | `api_verification_uses_the_registry` | without the registry a signature by a registered key does not count (old API behaviour), with it `verify_authority` passes and `get_required_signatures` asks for nothing more |
 | `pq_block_tests/witness_root_and_weight` | produced blocks carry a correct `pq_witness_root` and weigh less than their size; a pruned copy keeps id, merkle root, registrations and weight; pruned blocks pass only without signature checks, as `block_body_mismatch_exception`; altered signatures and a missing root are caught |
 | `pq_block_tests/pruned_blocks_apply_without_signature_checks` | a live node refuses a pruned block as a bad copy (`block_body_mismatch_exception`), a node without signature checks applies it and rebuilds the registry, later live signatures verify against it; a wrong witness root is refused the same way |
+| `pq_key_use_tests/message_signatures` | message signatures with and without the public key, verified with and without the registry; other digest, other key, swapped key and memo-key signers fail; transaction and block signatures never pass as message signatures and back; text form round trips |
+| `pq_key_use_tests/encrypted_memos` | a memo key registered by the `account_update` that sets it (no proof of possession needed); a memo key cannot be a signer; memos from a classic and from a post-quantum memo key are read by recipient and sender and by nobody else; a changed key exchange fails; old wallets get the memo back unchanged; companion-key classic memos; how much text fits |
+| `pq_key_use_tests/pq_only_account_lifecycle` | an account created with post-quantum keys only (memo key registered in the same transaction) transfers, posts, changes its posting key; a thief changes the owner key; the account is recovered with the old and the new post-quantum owner keys; it changes its recovery account |
+| `pq_block_tests/pq_witness_signing_key` | a witness switches to a post-quantum key and its blocks carry signer and signature, others stay secp256k1; same id, digest and weight when pruned; restored byte for byte; an altered signature or another key's signature is a bad copy, another signer another id; pushed through the normal path; `witness_set_properties` signed and registered by the signing key; back to secp256k1 |
+| `database_api_tests/verify_pq_message_signatures_test` (plugin_test) | `verify_signatures` with post-quantum signatures, before and after registration, per authority level and digest, in JSON, mixed with secp256k1; `find_pq_public_keys` with public keys |
 | `pq_pruning_tests/rolling_window` | a node with `block-log-pq-signature-retention = 40` serves the full, verifiable block while it is in the window, the pruned block (same id, merkle root and weight) after it, and has deleted the signature files; the registry still verifies new signatures |
 
 Results of the last run are in `README.md`.

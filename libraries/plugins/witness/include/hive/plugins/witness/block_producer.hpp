@@ -23,6 +23,8 @@ public:
 private:
   chain::chain_plugin&  _chain;
   chain::database&      _db;
+  /// the producing witness's signing key in the state before the block (what the block is checked against)
+  chain::public_key_type _head_signing_key;
 
   void _generate_block( chain::generate_block_flow_control* generate_block_ctrl, fc::time_point_sec when,
     const chain::account_name_type& witness_owner, const fc::ecc::private_key& block_signing_private_key );

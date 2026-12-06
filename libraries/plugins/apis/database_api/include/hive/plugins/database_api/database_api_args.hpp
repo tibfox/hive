@@ -574,6 +574,9 @@ struct verify_signatures_args
 {
   fc::sha256                    hash;
   vector< signature_type >      signatures;
+  /// post-quantum message signatures over hash (hex text, see hive/protocol/pq_signatures.hpp); they count next to
+  /// the keys recovered from signatures
+  vector< hive::protocol::pq_message_signature > pq_signatures;
   vector< account_name_type >   required_owner;
   vector< account_name_type >   required_active;
   vector< account_name_type >   required_posting;
@@ -616,12 +619,16 @@ struct verify_signatures_return
 struct find_pq_public_keys_args
 {
   std::vector< public_key_type > keys;
+  /// also return the public keys themselves (needed to encrypt a memo to a post-quantum memo key)
+  bool include_public_keys = false;
 };
 
 struct api_pq_public_key
 {
-  public_key_type commitment;
-  uint32_t        registered_in_block = 0;
+  public_key_type                commitment;
+  uint32_t                       registered_in_block = 0;
+  /// hex of the ML-DSA-44 (signing, commitment tag 0x10) or ML-KEM-768 (memo, tag 0x20) public key, if asked for
+  std::optional< std::string >   public_key;
 };
 
 struct find_pq_public_keys_return
@@ -866,6 +873,7 @@ FC_REFLECT( hive::plugins::database_api::verify_account_authority_args,
 FC_REFLECT( hive::plugins::database_api::verify_signatures_args,
   (hash)
   (signatures)
+  (pq_signatures)
   (required_owner)
   (required_active)
   (required_posting)
@@ -876,10 +884,10 @@ FC_REFLECT( hive::plugins::database_api::verify_signatures_return,
   (valid) )
 
 FC_REFLECT( hive::plugins::database_api::find_pq_public_keys_args,
-  (keys) )
+  (keys)(include_public_keys) )
 
 FC_REFLECT( hive::plugins::database_api::api_pq_public_key,
-  (commitment)(registered_in_block) )
+  (commitment)(registered_in_block)(public_key) )
 
 FC_REFLECT( hive::plugins::database_api::find_pq_public_keys_return,
   (keys) )

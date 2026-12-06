@@ -16,6 +16,7 @@ using hive::protocol::block_header;
 using hive::protocol::block_id_type;
 using hive::protocol::checksum_type;
 using hive::protocol::digest_type;
+using hive::protocol::public_key_type;
 using hive::protocol::signed_block;
 using hive::protocol::signed_block_header;
 using hive::protocol::signature_type;
@@ -94,7 +95,7 @@ class full_block_type
     mutable fc::microseconds decode_block_time; // only valid when has_unpacked_block
 
     mutable std::mutex block_signing_key_merkle_root_mutex;
-    mutable std::optional<fc::ecc::public_key> block_signing_key;
+    mutable std::optional<public_key_type> block_signing_key;
     mutable bool block_signing_key_accessed = false;
     mutable std::optional<checksum_type> merkle_root;
     mutable bool merkle_key_accessed = false;
@@ -108,6 +109,8 @@ class full_block_type
 
   public:
     static block_id_type construct_block_id(const char* signed_block_header_begin, size_t signed_block_header_size, uint32_t block_num);
+    /// block id and digest of a header that carries a pq_block_signature (both leave that extension out)
+    static void compute_id_and_digest_without_pq_block_signature(const signed_block_header& header, block_id_type* id, digest_type* digest);
 
     /// Compute block_id from compressed block data without constructing a full_block_type.
     /// Decompresses the block, parses the signed_block_header boundary, and computes SHA224.
@@ -125,19 +128,28 @@ class full_block_type
                                                                                 const std::optional<block_id_type> block_id = std::optional<block_id_type>());
     static std::shared_ptr<full_block_type> create_from_signed_block(const signed_block& block);
 
+    /// signer: secp256k1 producer key; pq_signer: post-quantum producer key instead (pq_block_signer/pq_block_signature)
     static std::shared_ptr<full_block_type> create_from_block_header_and_transactions(const block_header& header, 
                                                                                       const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions,
-                                                                                      const fc::ecc::private_key* signer);
+                                                                                      const fc::ecc::private_key* signer,
+                                                                                      const hive::protocol::pq_private_key_type* pq_signer = nullptr);
 
-    /// This block with all post-quantum signatures dropped, as a node that prunes them stores it: same header, id and
+    /// what pruning drops from a block: the producer's post-quantum signature and those of its transactions
+    struct pq_block_witness
+    {
+      std::optional<hive::protocol::pq_block_signature> block_signature;
+      std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>> transaction_signatures; ///< by transaction index
+      bool empty() const { return !block_signature && transaction_signatures.empty(); }
+    };
+
+    /// This block with all post-quantum signatures dropped, as a node that prunes them stores it: same id, digest and
     /// transaction merkle root; the pq_witness_root extension stays but can no longer be checked.
     std::shared_ptr<full_block_type> create_with_pq_signatures_stripped() const;
-    /// the post-quantum signatures of this block, by transaction index (what create_with_pq_signatures_stripped() drops)
-    std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>> get_pq_signatures() const;
+    /// the post-quantum signatures of this block (what create_with_pq_signatures_stripped() drops)
+    pq_block_witness get_pq_signatures() const;
     /// a pruned copy of a block with the given post-quantum signatures put back (same id); throws if the result does
-    /// not match the block's pq_witness_root
-    std::shared_ptr<full_block_type> create_with_pq_signatures_restored(
-      const std::vector<std::pair<uint32_t, hive::protocol::pq_signatures_extension>>& signatures) const;
+    /// not match the block's pq_witness_root or its pq_block_signer
+    std::shared_ptr<full_block_type> create_with_pq_signatures_restored(const pq_block_witness& signatures) const;
 
     void decode_block() const; // immediately decompresses & unpacks the block, called by the worker thread
     const signed_block& get_block() const;
@@ -151,7 +163,14 @@ class full_block_type
     void compute_legacy_block_message_hash() const;
     const fc::ripemd160& get_legacy_block_message_hash() const;
     void compute_signing_key() const;
-    const fc::ecc::public_key& get_signing_key() const;
+    /// the key the block is signed with: recovered from the secp256k1 witness_signature, or the pq_block_signer key once
+    /// its pq_block_signature is verified. Throws if no key can be recovered or the signature is invalid or missing.
+    const public_key_type& get_signing_key() const;
+    /// the producer's key for display (APIs, tools): the pq_block_signer key without checking its signature (which a
+    /// pruned block no longer has), otherwise get_signing_key()
+    public_key_type get_producer_key() const;
+    /// the digest the producer signs (sha256 of the header without its pq_block_signature)
+    const digest_type& get_digest() const;
 
     void decompress_block() const;
     const uncompressed_block_data& get_uncompressed_block() const;
