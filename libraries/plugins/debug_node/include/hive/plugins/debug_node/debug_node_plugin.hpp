@@ -120,6 +120,9 @@ class debug_node_plugin : public plugin< debug_node_plugin >
       bool immediate_generation
       );
 
+    /// a post-quantum witness signing key debug_generate_blocks signs with when the scheduled witness uses its commitment
+    void add_pq_signing_key( const hive::protocol::pq_private_key_type& key );
+
     void set_json_object_stream( const std::string& filename );
     void flush_json_object_stream();
 
@@ -138,6 +141,7 @@ class debug_node_plugin : public plugin< debug_node_plugin >
     void on_pre_apply_transaction( const hive::chain::transaction_notification& note );
     void on_post_apply_block( const hive::chain::block_notification& note );
     std::map<protocol::public_key_type, fc::ecc::private_key> _private_keys;
+    std::map<protocol::public_key_type, protocol::pq_private_key_type> _pq_private_keys;
 
     std::shared_ptr< detail::debug_node_plugin_impl > my;
 

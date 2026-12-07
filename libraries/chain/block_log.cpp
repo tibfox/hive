@@ -813,7 +813,16 @@ namespace hive { namespace chain {
         fc::raw::unpack(ds, hdr);
         signature_type sig;
         fc::raw::unpack(ds, sig);
-        entry.block_id = full_block_type::construct_block_id(raw_ptr, ds.tellp(), hdr.block_num());
+        if (hive::protocol::find_pq_block_signature(hdr))
+        {
+          // the id leaves a post-quantum producer signature out
+          signed_block_header signed_hdr;
+          (block_header&)signed_hdr = hdr;
+          signed_hdr.witness_signature = sig;
+          full_block_type::compute_id_and_digest_without_pq_block_signature(signed_hdr, &entry.block_id, nullptr);
+        }
+        else
+          entry.block_id = full_block_type::construct_block_id(raw_ptr, ds.tellp(), hdr.block_num());
       }
       else
       {

@@ -48,6 +48,9 @@ namespace hive { namespace chain {
       bool      load_snapshot = false;
       bool      replay = false;
       bool      force_replay = false;
+      /// newest blocks whose post-quantum signatures are kept (and served); older blocks are kept without them.
+      /// 0 keeps all signatures in the block log (see pq_witness_store)
+      uint32_t  pq_signature_retention_blocks = 0;
     };
     /** @param allow_artifacts_regeneration - when true and read_only is also true, allows
      *    auto-regenerating artifacts instead of throwing on errors. Ignored in write mode.

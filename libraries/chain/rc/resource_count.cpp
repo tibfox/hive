@@ -604,7 +604,12 @@ void resource_credits::count_resources(
         usage = 0;
   };
 
-  if( vtor.subsidized_op && tx.operations.size() == 1 && tx.signatures.size() <= vtor.subsidized_signatures )
+  // post-quantum signers count like signatures; their number is permanent (the signatures themselves can be pruned),
+  // so RC comes out the same when a block is replayed without them
+  const size_t pq_signers = hive::protocol::pq_signature_count( tx );
+  const size_t signatures = tx.signatures.size() + pq_signers;
+
+  if( vtor.subsidized_op && tx.operations.size() == 1 && signatures <= vtor.subsidized_signatures )
   {
     // transactions with single subsidized operation with normal amount of signatures are free
     // (for now just account recovery operation, but we might have more in the future)
@@ -621,12 +626,13 @@ void resource_credits::count_resources(
 
   uint32_t expiration_hours = ( tx.expiration.sec_since_epoch() - now.sec_since_epoch() + 3600 - 1 ) / 3600;
   result[ resource_state_bytes ] += vtor.state_bytes_count
-    + size_info.transaction_base_size * expiration_hours;
+    + size_info.transaction_base_size * expiration_hours
+    + size_info.pq_public_key_registration_size * hive::protocol::pq_key_registration_count( tx );
   //we could also charge for data stored in full_transaction, but its lifetime is not that long and
   //it is not state data
 
   result[ resource_execution_time ] += vtor.execution_time_count
-    + exec_info.transaction_time + exec_info.verify_authority_time * tx.signatures.size();
+    + exec_info.transaction_time + exec_info.verify_authority_time * signatures;
 
   prevent_negative( result );
 }

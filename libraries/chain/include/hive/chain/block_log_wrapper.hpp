@@ -2,6 +2,7 @@
 
 #include <hive/chain/block_log_artifacts.hpp>
 #include <hive/chain/block_storage_interface.hpp>
+#include <hive/chain/pq_witness_store.hpp>
 #include <hive/chain/detail/block_attributes.hpp>
 #include <atomic>
 #include <deque>
@@ -217,6 +218,11 @@ namespace hive { namespace chain {
     };
     std::deque< atomic_block_log_ptr_t > _logs;
     std::deque< block_log_ptr_t >     _garbage_collection;
+    /// post-quantum signatures of the newest blocks when the block log keeps blocks without them
+    pq_witness_store                  _pq_witnesses;
+
+  public:
+    const pq_witness_store& get_pq_witness_store() const { return _pq_witnesses; }
   };
 
 } }

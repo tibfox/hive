@@ -390,7 +390,7 @@ api_witness_schedule_object::api_witness_schedule_object( const witness_schedule
 api_signed_block_object::api_signed_block_object(const std::shared_ptr<full_block_type>& full_block) :
   signed_block(full_block->get_block()),
   block_id(full_block->get_block_id()),
-  signing_key(full_block->get_signing_key())
+  signing_key(full_block->get_producer_key())
 {
   const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions = full_block->get_full_transactions();
   transaction_ids.reserve(transactions.size());

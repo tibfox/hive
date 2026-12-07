@@ -40,4 +40,7 @@
 #define HIVE_HARDFORK_1_29_STRICT_RC_DELEGATION_RULES (HIVE_HARDFORK_1_29)
 // RC usage collected by failed operations embedded in custom_json is reverted along with their changes in state (issue #866)
 #define HIVE_HARDFORK_1_29_REVERT_RC_USAGE_OF_FAILED_CUSTOM_OPS (HIVE_HARDFORK_1_29)
+// PROPOSAL / PROTOTYPE: post-quantum (ML-DSA-44) transaction signatures and key commitments in authorities.
+// Attached to the next hardfork only so the prototype can be tested; it would move to whichever hardfork ships it.
+#define HIVE_HARDFORK_1_29_PQ_SIGNATURES (HIVE_HARDFORK_1_29)
 #endif

@@ -3,6 +3,7 @@
 #include <hive/chain/block_log_compression.hpp>
 #include <hive/protocol/merkle.hpp>
 #include <fc/bitutil.hpp>
+#include <algorithm>
 
 #include <fc/io/json.hpp>
 
@@ -102,7 +103,8 @@ full_block_type::~full_block_type()
 
 /* static */ std::shared_ptr<full_block_type> full_block_type::create_from_block_header_and_transactions(const block_header& header, 
                                                                                                          const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions,
-                                                                                                         const fc::ecc::private_key* signer)
+                                                                                                         const fc::ecc::private_key* signer,
+                                                                                                         const hive::protocol::pq_private_key_type* pq_signer /* = nullptr */)
 { try {
   std::shared_ptr<full_block_type> full_block = std::make_shared<full_block_type>();
 
@@ -120,6 +122,19 @@ full_block_type::~full_block_type()
   //full_block->compute_merkle_root_time = compute_end - compute_begin;
   //fc_ilog(fc::logger::get("worker_thread"), "merkle_root calculation took ${t}us", ( "t", full_block->compute_merkle_root_time ));
   new_block.transaction_merkle_root = *full_block->merkle_root;
+  // post-quantum signatures are not in the transaction merkle root; a block carrying any commits to them separately
+  if (std::optional<checksum_type> witness_root = compute_pq_witness_root(full_transactions))
+    new_block.extensions.insert(hive::protocol::block_header_extensions(hive::protocol::pq_witness_root{*witness_root}));
+  // a post-quantum producer key: the header names it (part of digest and id), then the signature over that digest
+  // goes into an extension that digest and id leave out; witness_signature stays all zero
+  if (pq_signer)
+  {
+    const public_key_type pq_key = hive::protocol::pq_key_commitment(*pq_signer);
+    new_block.extensions.insert(hive::protocol::block_header_extensions(hive::protocol::pq_block_signer{pq_key}));
+    const digest_type pq_digest = digest_type::hash((const block_header&)new_block);
+    new_block.extensions.insert(hive::protocol::block_header_extensions(hive::protocol::sign_pq_block(pq_digest, *pq_signer)));
+    full_block->block_signing_key = pq_key;
+  }
 
   // let's start generating the serialized version of the block:
   // first, compute the total size of all the serialized transactions
@@ -145,15 +160,18 @@ full_block_type::~full_block_type()
   full_block->digest = digest_type::hash(decoded_block_storage->uncompressed_block.raw_bytes.get(), full_block->block_header_size);
 
   // now that we've serialized the data used in computing the digest, use that to sign the block
-  if (signer)
+  if (signer && !pq_signer)
   {
     new_block.witness_signature = signer->sign_compact(full_block->digest);
-    full_block->block_signing_key = signer->get_public_key();
+    full_block->block_signing_key = public_key_type(signer->get_public_key());
   }
   // and serialize the signature
   fc::raw::pack(datastream, new_block.witness_signature);
   full_block->signed_block_header_size = datastream.tellp();
-  full_block->block_id = construct_block_id(decoded_block_storage->uncompressed_block.raw_bytes.get(), full_block->signed_block_header_size, header.block_num());
+  if (hive::protocol::find_pq_block_signature(new_block))
+    compute_id_and_digest_without_pq_block_signature(new_block, &full_block->block_id, &full_block->digest);
+  else
+    full_block->block_id = construct_block_id(decoded_block_storage->uncompressed_block.raw_bytes.get(), full_block->signed_block_header_size, header.block_num());
   full_block->has_block_id.store(true, std::memory_order_release);
 
   // then serialize the vector of transactions
@@ -331,7 +349,29 @@ const compressed_block_data& full_block_type::get_alternate_compressed_block() c
   fc::raw::unpack(ds, sig);
   size_t signed_hdr_size = ds.tellp();
 
+  if (hive::protocol::find_pq_block_signature(hdr))
+  {
+    signed_block_header signed_hdr;
+    (block_header&)signed_hdr = hdr;
+    signed_hdr.witness_signature = sig;
+    block_id_type id;
+    compute_id_and_digest_without_pq_block_signature(signed_hdr, &id, nullptr);
+    return id;
+  }
   return construct_block_id(raw_bytes.get(), signed_hdr_size, hdr.block_num());
+}
+
+/* static */ void full_block_type::compute_id_and_digest_without_pq_block_signature(const signed_block_header& header,
+                                                                                    block_id_type* id, digest_type* digest)
+{
+  // the pq_block_signature extension is the signature over the digest: like witness_signature it cannot be in the
+  // digest, and unlike it, it is not in the id either, so blocks keep their id when it is pruned
+  const signed_block_header stripped = hive::protocol::strip_pq_block_signature(header);
+  const std::vector<char> packed = fc::raw::pack_to_vector(stripped);
+  if (id)
+    *id = construct_block_id(packed.data(), packed.size(), header.block_num());
+  if (digest)
+    *digest = digest_type::hash(packed.data(), packed.size() - fc::raw::pack_size(stripped.witness_signature));
 }
 
 fc::ecc::public_key full_block_type::signee( const signature_type& witness_signature, const digest_type& digest ) const
@@ -375,6 +415,19 @@ void full_block_type::decode_block_header() const
     fc::raw::unpack(datastream, decoded_block_storage->block->witness_signature);
     signed_block_header_size = datastream.tellp();
     
+    if (hive::protocol::find_pq_block_signature(*decoded_block_storage->block))
+    {
+      // id and digest leave the post-quantum block signature out
+      block_id_type id;
+      compute_id_and_digest_without_pq_block_signature(*decoded_block_storage->block, &id, &digest);
+      if (!has_block_id.load(std::memory_order_consume))
+      {
+        block_id = id;
+        has_block_id.store(true, std::memory_order_release);
+      }
+    }
+    else
+    {
     // construct the block id (not always needed, but we assume it's cheap enough that it's not worth doing lazily)
     if (!has_block_id.load(std::memory_order_consume))
     {
@@ -385,6 +438,7 @@ void full_block_type::decode_block_header() const
     // construct the block digest (also not always needed, but we assume it's cheap enough that it's not worth doing lazily)
     // digest is just the hash of the block_header
     digest = digest_type::hash(decoded_block_storage->uncompressed_block.raw_bytes.get(), block_header_size);
+    }
     
     fc::time_point decode_block_header_end = fc::time_point::now();
     decode_block_header_time = decode_block_header_end - decode_block_header_begin;
@@ -417,7 +471,10 @@ void full_block_type::decode_block_id_only() const
     fc::raw::unpack(datastream, decoded_block_storage->block->witness_signature);
     signed_block_header_size = datastream.tellp();
 
-    block_id = construct_block_id(decoded_block_storage->uncompressed_block.raw_bytes.get(), signed_block_header_size, decoded_block_storage->block->block_num());
+    if (hive::protocol::find_pq_block_signature(*decoded_block_storage->block))
+      compute_id_and_digest_without_pq_block_signature(*decoded_block_storage->block, &block_id, &digest);
+    else
+      block_id = construct_block_id(decoded_block_storage->uncompressed_block.raw_bytes.get(), signed_block_header_size, decoded_block_storage->block->block_num());
     has_block_id.store(true, std::memory_order_release);
 
     fc::time_point decode_block_header_end = fc::time_point::now();
@@ -427,7 +484,10 @@ void full_block_type::decode_block_id_only() const
   }
   else if (!has_block_id.load(std::memory_order_consume))
   {
-    block_id = construct_block_id(decoded_block_storage->uncompressed_block.raw_bytes.get(), signed_block_header_size, decoded_block_storage->block->block_num());
+    if (hive::protocol::find_pq_block_signature(*decoded_block_storage->block))
+      compute_id_and_digest_without_pq_block_signature(*decoded_block_storage->block, &block_id, &digest);
+    else
+      block_id = construct_block_id(decoded_block_storage->uncompressed_block.raw_bytes.get(), signed_block_header_size, decoded_block_storage->block->block_num());
     has_block_id.store(true, std::memory_order_release);
   }
 }
@@ -589,13 +649,42 @@ void full_block_type::compute_signing_key() const
   {
     decode_block_header();
     fc::time_point compute_begin = fc::time_point::now();
-    block_signing_key = signee(decoded_block_storage->block->witness_signature, digest);
+    const signed_block_header& header = *decoded_block_storage->block;
+    if (const hive::protocol::pq_block_signer* pq_signer = hive::protocol::find_pq_block_signer(header))
+    {
+      // no key to recover: the header names it, the signature (with the public key) proves it
+      const hive::protocol::pq_block_signature* pq_signature = hive::protocol::find_pq_block_signature(header);
+      FC_ASSERT(pq_signature != nullptr, "Post-quantum block signature is missing (pruned block)");
+      const public_key_type key = hive::protocol::verify_pq_block_signature(digest, *pq_signature);
+      FC_ASSERT(key == pq_signer->key, "Post-quantum block signature is not by the key the block names",
+                ("signer", pq_signer->key)("key", key));
+      block_signing_key = key;
+    }
+    else
+    {
+      FC_ASSERT(hive::protocol::find_pq_block_signature(header) == nullptr,
+                "Post-quantum block signature in a block without post-quantum signer");
+      block_signing_key = public_key_type(signee(header.witness_signature, digest));
+    }
     fc::time_point compute_end = fc::time_point::now();
     compute_block_signing_key_time = compute_end - compute_begin;
   }
 }
 
-const fc::ecc::public_key& full_block_type::get_signing_key() const
+public_key_type full_block_type::get_producer_key() const
+{
+  if (const hive::protocol::pq_block_signer* signer = hive::protocol::find_pq_block_signer(get_block_header()))
+    return signer->key;
+  return get_signing_key();
+}
+
+const digest_type& full_block_type::get_digest() const
+{
+  decode_block_header();
+  return digest;
+}
+
+const public_key_type& full_block_type::get_signing_key() const
 {
   {
     std::lock_guard<std::mutex> guard(block_signing_key_merkle_root_mutex);
@@ -633,6 +722,135 @@ uint32_t full_block_type::get_uncompressed_block_size() const
                  [](const std::shared_ptr<full_transaction_type>& transaction) { return transaction->get_merkle_digest(); });
 
   return hive::protocol::calculate_merkle_root(std::move(ids));
+}
+
+/* static */ std::optional<checksum_type> full_block_type::compute_pq_witness_root(const std::vector<std::shared_ptr<full_transaction_type>>& full_transactions)
+{
+  if (std::none_of(full_transactions.begin(), full_transactions.end(),
+                   [](const std::shared_ptr<full_transaction_type>& transaction) { return hive::protocol::has_pq_signatures(transaction->get_transaction()); }))
+    return std::optional<checksum_type>();
+  std::vector<digest_type> ids;
+  ids.reserve(full_transactions.size());
+  for (const std::shared_ptr<full_transaction_type>& transaction : full_transactions)
+    ids.push_back(transaction->get_witness_digest());
+  return hive::protocol::calculate_merkle_root(std::move(ids));
+}
+
+namespace
+{
+  /// header with its extensions as given, packed: the start of a block whose post-quantum block signature changed
+  std::vector<char> pack_signed_header(const signed_block_header& header)
+  {
+    return fc::raw::pack_to_vector(header);
+  }
+}
+
+std::shared_ptr<full_block_type> full_block_type::create_with_pq_signatures_stripped() const
+{
+  const std::vector<std::shared_ptr<full_transaction_type>>& transactions = get_full_transactions();
+  const signed_block_header& header = get_block_header();
+  const auto& raw = get_uncompressed_block();
+  const char* block_begin = raw.raw_bytes.get();
+  // the header is written without its pq_block_signature (digest and id do not change, they leave it out), witness
+  // signature and transaction count are kept byte for byte; transactions are written stripped.
+  // Transactions are the tail of the block. (Their own buffers are not always inside the block's: a block this node
+  // produced keeps the pending transactions' buffers, so the start is computed from sizes, not taken from pointers.)
+  size_t transactions_size = 0;
+  for (const std::shared_ptr<full_transaction_type>& transaction : transactions)
+    transactions_size += transaction->get_transaction_size();
+  FC_ASSERT(transactions_size + signed_block_header_size <= raw.raw_size, "Malformed block");
+  std::vector<char> stripped;
+  if (hive::protocol::find_pq_block_signature(header))
+    stripped = pack_signed_header(hive::protocol::strip_pq_block_signature(header));
+  else
+    stripped.assign(block_begin, block_begin + signed_block_header_size);
+  stripped.insert(stripped.end(), block_begin + signed_block_header_size, block_begin + raw.raw_size - transactions_size);
+  for (const std::shared_ptr<full_transaction_type>& transaction : transactions)
+  {
+    const std::vector<char> bytes = transaction->get_serialized_transaction_without_pq_signatures();
+    stripped.insert(stripped.end(), bytes.begin(), bytes.end());
+  }
+  std::unique_ptr<char[]> stripped_bytes(new char[stripped.size()]);
+  memcpy(stripped_bytes.get(), stripped.data(), stripped.size());
+  return create_from_uncompressed_block_data(std::move(stripped_bytes), stripped.size(), get_block_id());
+}
+
+full_block_type::pq_block_witness full_block_type::get_pq_signatures() const
+{
+  pq_block_witness result;
+  if (const hive::protocol::pq_block_signature* block_signature = hive::protocol::find_pq_block_signature(get_block_header()))
+    result.block_signature = *block_signature;
+  const std::vector<std::shared_ptr<full_transaction_type>>& transactions = get_full_transactions();
+  for (uint32_t i = 0; i < transactions.size(); ++i)
+    if (const hive::protocol::pq_signatures_extension* signatures = hive::protocol::find_pq_signatures(transactions[i]->get_transaction()))
+      result.transaction_signatures.emplace_back(i, *signatures);
+  return result;
+}
+
+std::shared_ptr<full_block_type> full_block_type::create_with_pq_signatures_restored(const pq_block_witness& signatures) const
+{
+  const std::vector<std::shared_ptr<full_transaction_type>>& transactions = get_full_transactions();
+  const signed_block_header& header = get_block_header();
+  const auto& raw = get_uncompressed_block();
+  const char* block_begin = raw.raw_bytes.get();
+  size_t transactions_size = 0;
+  for (const std::shared_ptr<full_transaction_type>& transaction : transactions)
+    transactions_size += transaction->get_transaction_size();
+  FC_ASSERT(transactions_size + signed_block_header_size <= raw.raw_size, "Malformed block");
+  std::vector<char> restored;
+  if (signatures.block_signature)
+  {
+    FC_ASSERT(hive::protocol::find_pq_block_signer(header) != nullptr, "Post-quantum block signature for a block without post-quantum signer");
+    signed_block_header with_signature = hive::protocol::strip_pq_block_signature(header);
+    with_signature.extensions.insert(hive::protocol::block_header_extensions(*signatures.block_signature));
+    restored = pack_signed_header(with_signature);
+  }
+  else
+    restored.assign(block_begin, block_begin + signed_block_header_size);
+  restored.insert(restored.end(), block_begin + signed_block_header_size, block_begin + raw.raw_size - transactions_size);
+  auto next = signatures.transaction_signatures.begin();
+  for (uint32_t i = 0; i < transactions.size(); ++i)
+  {
+    std::vector<char> bytes;
+    if (next != signatures.transaction_signatures.end() && next->first == i)
+      bytes = transactions[i]->get_serialized_transaction_with_pq_signatures((next++)->second);
+    else
+      bytes = transactions[i]->get_serialized_transaction_without_pq_signatures();
+    restored.insert(restored.end(), bytes.begin(), bytes.end());
+  }
+  FC_ASSERT(next == signatures.transaction_signatures.end(), "Post-quantum signatures for a transaction the block does not have");
+  std::unique_ptr<char[]> restored_bytes(new char[restored.size()]);
+  memcpy(restored_bytes.get(), restored.data(), restored.size());
+  std::shared_ptr<full_block_type> result = create_from_uncompressed_block_data(std::move(restored_bytes), restored.size(), get_block_id());
+
+  // only hand out a block whose signatures are the ones its header committed to
+  if (!signatures.transaction_signatures.empty())
+  {
+    const checksum_type* declared = nullptr;
+    for (const auto& e : result->get_block().extensions)
+      if (e.which() == hive::protocol::block_header_extensions::tag<hive::protocol::pq_witness_root>::value)
+        declared = &e.get<hive::protocol::pq_witness_root>().merkle_root;
+    const std::optional<checksum_type> actual = compute_pq_witness_root(result->get_full_transactions());
+    FC_ASSERT(declared != nullptr && actual && *declared == *actual,
+              "Restored post-quantum signatures of block ${n} do not match its pq_witness_root", ("n", get_block_num()));
+  }
+  if (signatures.block_signature)
+    result->get_signing_key(); // throws unless it is a valid signature by the key the header names
+  return result;
+}
+
+uint32_t full_block_type::get_block_weight() const
+{
+  // header and transaction count as they are, each transaction by its weight (equal to its size unless it has
+  // post-quantum signers): a block and its pruned copy weigh the same
+  size_t weight = get_uncompressed_block_size();
+  for (const std::shared_ptr<full_transaction_type>& transaction : get_full_transactions())
+    weight = weight - transaction->get_transaction_size() + transaction->get_transaction_weight();
+  // the producer's post-quantum signature is not counted at all: it is the same for every block of its producer,
+  // takes no room from transactions, and the pruned copy (without it) has to weigh the same
+  if (const hive::protocol::pq_block_signature* block_signature = hive::protocol::find_pq_block_signature(get_block_header()))
+    weight -= fc::raw::pack_size(hive::protocol::block_header_extensions(*block_signature));
+  return weight;
 }
 
 void full_block_type::compute_merkle_root() const

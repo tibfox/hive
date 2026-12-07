@@ -39,7 +39,7 @@ full_transaction_type::full_transaction_type()
 full_transaction_type::~full_transaction_type()
 {
   if (is_in_cache)
-    full_transaction_cache::get_instance().remove_from_cache(get_merkle_digest());
+    full_transaction_cache::get_instance().remove_from_cache(get_witness_digest());
   number_of_instances_destroyed.fetch_add(1, std::memory_order_relaxed);
 
   if (validation_attempted.load(std::memory_order_relaxed) && !validation_accessed.load(std::memory_order_relaxed))
@@ -48,6 +48,79 @@ full_transaction_type::~full_transaction_type()
     fc_ilog(fc::logger::get("worker_thread"), "transaction signature keys pre-computed, but full_transaction_type::get_signature_keys() was never called");
   if (has_required_authorities.load(std::memory_order_relaxed) && !required_authorities_accessed.load(std::memory_order_relaxed))
     fc_ilog(fc::logger::get("worker_thread"), "transaction required authorities pre-computed, but full_transaction_type::get_required_authorities() was never called");
+}
+
+namespace
+{
+  /**
+   * Writes the serialized transaction slice with its extensions replaced by @p extensions (a subset of its own: without
+   * the post-quantum signatures, or without signatures and signer list; see hive/protocol/pq_signatures.hpp). Extensions
+   * are the last field of a transaction and hold no assets, so the bytes before them are copied as they are and only
+   * the remaining extensions are packed again: no need to know whether the transaction was packed in legacy or HF26
+   * format, and no lock is taken.
+   */
+  template<typename Encoder>
+  void write_transaction_with_extensions(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
+                                         const hive::protocol::transaction_extensions_type& extensions, Encoder& enc)
+  {
+    const size_t extensions_size = fc::raw::pack_size(trx.extensions);
+    FC_ASSERT(serialized.begin + extensions_size <= serialized.transaction_end, "Malformed transaction extensions");
+    const char* extensions_begin = serialized.transaction_end - extensions_size;
+    enc.write(serialized.begin, extensions_begin - serialized.begin);
+    fc::raw::pack(enc, extensions);
+  }
+
+  /// the bytes signers sign and the id is taken from: without post-quantum signer list and signatures
+  template<typename Encoder>
+  void write_transaction_without_pq_signing_data(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
+                                                 Encoder& enc)
+  {
+    write_transaction_with_extensions(trx, serialized, hive::protocol::strip_pq_signing_data(trx).extensions, enc);
+  }
+
+  /// the permanent part of the transaction (without the signatures section): without post-quantum signatures only
+  template<typename Encoder>
+  void write_transaction_without_pq_signatures(const hive::protocol::transaction& trx, const serialized_transaction_data& serialized,
+                                               Encoder& enc)
+  {
+    write_transaction_with_extensions(trx, serialized, hive::protocol::strip_pq_signatures(trx).extensions, enc);
+  }
+}
+
+namespace
+{
+  struct vector_writer
+  {
+    std::vector<char>& out;
+    void write(const char* data, size_t size) { out.insert(out.end(), data, data + size); }
+    void put(char c) { out.push_back(c); }
+  };
+}
+
+std::vector<char> full_transaction_type::get_serialized_transaction_without_pq_signatures() const
+{
+  std::vector<char> result;
+  if (!hive::protocol::has_pq_signatures(get_transaction()))
+  {
+    result.assign(serialized_transaction.begin, serialized_transaction.signed_transaction_end);
+    return result;
+  }
+  vector_writer writer{result};
+  write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, writer);
+  writer.write(serialized_transaction.transaction_end, serialized_transaction.signed_transaction_end - serialized_transaction.transaction_end);
+  return result;
+}
+
+std::vector<char> full_transaction_type::get_serialized_transaction_with_pq_signatures(const hive::protocol::pq_signatures_extension& signatures) const
+{
+  FC_ASSERT(!hive::protocol::has_pq_signatures(get_transaction()), "Transaction already carries post-quantum signatures");
+  hive::protocol::transaction_extensions_type extensions = get_transaction().extensions;
+  extensions.insert(hive::protocol::transaction_extension(signatures));
+  std::vector<char> result;
+  vector_writer writer{result};
+  write_transaction_with_extensions(get_transaction(), serialized_transaction, extensions, writer);
+  writer.write(serialized_transaction.transaction_end, serialized_transaction.signed_transaction_end - serialized_transaction.transaction_end);
+  return result;
 }
 
 const signed_transaction& full_transaction_type::get_transaction() const
@@ -73,11 +146,51 @@ const hive::protocol::digest_type& full_transaction_type::get_merkle_digest() co
     std::lock_guard<std::mutex> guard(results_mutex);
     if (!has_merkle_digest.load(std::memory_order_consume))
     {
-      merkle_digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.signed_transaction_end - serialized_transaction.begin);
+      if (BOOST_UNLIKELY(hive::protocol::has_pq_signatures(get_transaction())))
+      {
+        hive::protocol::digest_type::encoder enc;
+        write_transaction_without_pq_signatures(get_transaction(), serialized_transaction, enc);
+        enc.write(serialized_transaction.transaction_end, serialized_transaction.signed_transaction_end - serialized_transaction.transaction_end);
+        merkle_digest = enc.result();
+      }
+      else
+        merkle_digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.signed_transaction_end - serialized_transaction.begin);
       has_merkle_digest.store(true, std::memory_order_release);
     }
   }
   return merkle_digest;
+}
+
+const hive::protocol::digest_type& full_transaction_type::get_witness_digest() const
+{
+  if (!has_witness_digest.load(std::memory_order_consume))
+  {
+    std::lock_guard<std::mutex> guard(results_mutex);
+    if (!has_witness_digest.load(std::memory_order_consume))
+    {
+      witness_digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.signed_transaction_end - serialized_transaction.begin);
+      has_witness_digest.store(true, std::memory_order_release);
+    }
+  }
+  return witness_digest;
+}
+
+const hive::protocol::digest_type& full_transaction_type::get_sig_digest() const
+{
+  if (!has_signature_info.load(std::memory_order_consume))
+    compute_signature_keys();
+  return signature_info.sig_digest;
+}
+
+size_t full_transaction_type::get_pq_witness_size() const
+{
+  return hive::protocol::pq_witness_size(get_transaction());
+}
+
+size_t full_transaction_type::get_transaction_weight() const
+{
+  // the declared witness size comes from the permanent signer list: a pruned copy weighs the same
+  return hive::protocol::pq_weight(get_transaction_size(), get_pq_witness_size(), hive::protocol::pq_declared_witness_size(get_transaction()));
 }
 
 const fc::ripemd160& full_transaction_type::get_legacy_transaction_message_hash() const
@@ -101,7 +214,15 @@ const hive::protocol::digest_type& full_transaction_type::get_digest() const
     std::lock_guard<std::mutex> guard(results_mutex);
     if (!has_digest_and_transaction_id.load(std::memory_order_consume))
     {
-      digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
+      // post-quantum signers and signatures sit in the transaction's extensions but are not hashed: re-serialize without them
+      if (BOOST_UNLIKELY(hive::protocol::has_pq_signing_data(get_transaction())))
+      {
+        hive::protocol::digest_type::encoder enc;
+        write_transaction_without_pq_signing_data(get_transaction(), serialized_transaction, enc);
+        digest = enc.result();
+      }
+      else
+        digest = hive::protocol::digest_type::hash(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
       transaction_id = hive::protocol::transaction_id_type();
       memcpy(transaction_id._hash, digest._hash, std::min(sizeof(hive::protocol::transaction_id_type), sizeof(hive::protocol::digest_type)));
       has_digest_and_transaction_id.store(true, std::memory_order_release);
@@ -115,7 +236,10 @@ hive::protocol::digest_type full_transaction_type::compute_sig_digest(const hive
 {
   hive::protocol::digest_type::encoder enc;
   fc::raw::pack(enc, chain_id);
-  enc.write(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
+  if (BOOST_UNLIKELY(hive::protocol::has_pq_signing_data(get_transaction())))
+    write_transaction_without_pq_signing_data(get_transaction(), serialized_transaction, enc);
+  else
+    enc.write(serialized_transaction.begin, serialized_transaction.transaction_end - serialized_transaction.begin);
   return enc.result();
 }
 
@@ -152,6 +276,12 @@ void full_transaction_type::compute_signature_keys() const
           HIVE_ASSERT(new_signature_info.signature_keys.insert(fc::ecc::public_key(signature, new_signature_info.sig_digest)).second,
                       hive::protocol::tx_duplicate_sig,
                       "Duplicate signature detected");
+        }
+        const size_t pq_signatures = hive::protocol::pq_signature_count(get_transaction());
+        if (pq_signatures)
+        {
+          number_of_signatures_recovered.fetch_add(pq_signatures, std::memory_order_relaxed);
+          hive::protocol::add_pq_signature_keys(get_transaction(), new_signature_info.sig_digest, new_signature_info.signature_keys);
         }
       }
       FC_RETHROW_EXCEPTIONS(error, "")
@@ -491,7 +621,8 @@ bool has_acceptable_pending_signature_count(const full_transaction_type& full_tr
 {
   // the bound is never below HIVE_MAX_SIG_CHECK_ACCOUNTS * HIVE_MAX_AUTHORITY_MEMBERSHIP, so only a transaction with
   // more signatures has its required authorities counted
-  const size_t signatures = full_transaction.get_transaction().signatures.size();
+  const size_t signatures = full_transaction.get_transaction().signatures.size() +
+                            hive::protocol::pq_signature_count(full_transaction.get_transaction());
   return signatures <= size_t(HIVE_MAX_SIG_CHECK_ACCOUNTS) * HIVE_MAX_AUTHORITY_MEMBERSHIP ||
          signatures <= max_pending_transaction_signatures(full_transaction);
 }
@@ -618,7 +749,9 @@ full_transaction_ptr full_transaction_cache::add_to_cache(const full_transaction
       my->cache.erase(iter);
   });
 
-  auto result = my->cache.insert(std::make_pair(transaction->get_merkle_digest(), transaction));
+  // keyed on all bytes: two transactions that differ only in post-quantum signatures share their merkle digest and id,
+  // and one with a broken signature must not stand in for the valid one
+  auto result = my->cache.insert(std::make_pair(transaction->get_witness_digest(), transaction));
   if (result.second) // insert succeeded
   {
     transaction->set_is_in_cache();

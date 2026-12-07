@@ -238,6 +238,17 @@ public:
 
   const protocol::account_name_type& get_witness_owner() const { return witness_owner; }
   const fc::ecc::private_key& get_block_signing_private_key() const { return block_signing_private_key; }
+  /// a post-quantum witness signing key, used instead of the secp256k1 one when set
+  void set_pq_block_signing_private_key( const protocol::pq_private_key_type& key ) { pq_block_signing_private_key = key; }
+  const std::optional< protocol::pq_private_key_type >& get_pq_block_signing_private_key() const { return pq_block_signing_private_key; }
+
+  /// Finds the private key (secp256k1 or post-quantum) for a signing key; false if the producer does not hold it.
+  /// A block is checked against the witness's key in the state before it, which differs from the key chosen in
+  /// advance when a pending transaction changes it; the producer then asks for the right one.
+  typedef std::function< bool( const protocol::public_key_type&, fc::ecc::private_key&,
+                               std::optional< protocol::pq_private_key_type >& ) > signing_key_finder_t;
+  void set_signing_key_finder( signing_key_finder_t finder ) { signing_key_finder = std::move( finder ); }
+  const signing_key_finder_t& get_signing_key_finder() const { return signing_key_finder; }
   uint32_t get_skip_flags() const { return skip; }
   virtual bool skip_transaction_reapplication() const { return false; } //redefined in queen_plugin
 
@@ -255,6 +266,8 @@ protected:
   fc::time_point_sec block_ts;
   protocol::account_name_type witness_owner;
   fc::ecc::private_key block_signing_private_key;
+  std::optional< protocol::pq_private_key_type > pq_block_signing_private_key;
+  signing_key_finder_t signing_key_finder;
   uint32_t skip;
   mutable std::shared_ptr<boost::promise<void>> prom;
 };

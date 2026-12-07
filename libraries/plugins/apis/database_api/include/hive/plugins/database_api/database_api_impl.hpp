@@ -81,6 +81,7 @@ class database_api_impl
       (verify_authority)
       (verify_account_authority)
       (verify_signatures)
+      (find_pq_public_keys)
       (is_known_transaction)
     )
 

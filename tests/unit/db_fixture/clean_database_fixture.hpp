@@ -17,7 +17,9 @@ struct clean_database_fixture : public hived_fixture
     // (see genesis_database_fixture) should override these, since that emulation distorts such tests.
     const HIVE_asset& init_hive_supply = HIVE_INITIAL_TEST_SUPPLY,
     const HBD_asset& init_hbd_supply = HBD_INITIAL_TEST_SUPPLY,
-    const HIVE_asset& init_vesting_supply = HP_INITIAL_TEST_SUPPLY );
+    const HIVE_asset& init_vesting_supply = HP_INITIAL_TEST_SUPPLY,
+    // more config.ini lines for the node
+    const config_arg_override_t& extra_config = config_arg_override_t() );
   virtual ~clean_database_fixture();
 
   void validate_database();

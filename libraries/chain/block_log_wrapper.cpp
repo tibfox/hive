@@ -99,6 +99,7 @@ void block_log_wrapper::open_and_init( const block_log_open_args& bl_open_args, 
   _open_args = bl_open_args;
   common_open_and_init( read_only, allow_artifacts_regeneration, true /*allow_splitting_monolithic_log*/,
     db ? db->get_last_irreversible_block_data() : full_block_ptr_t() /*state_head_block*/ );
+  _pq_witnesses.open( _open_args.data_dir / "pq_witnesses", _open_args.pq_signature_retention_blocks, !read_only );
 }
 
 void block_log_wrapper::open_and_init( const fc::path& path, bool read_only, bool allow_artifacts_regeneration,
@@ -107,6 +108,8 @@ void block_log_wrapper::open_and_init( const fc::path& path, bool read_only, boo
   _open_args.data_dir = path.parent_path();
   common_open_and_init( read_only, allow_artifacts_regeneration, false /*allow_splitting_monolithic_log*/,
                         full_block_ptr_t(), start_from_part );
+  // tools: read kept post-quantum signatures if there are any, never prune
+  _pq_witnesses.open( _open_args.data_dir / "pq_witnesses", 0, false );
 }
 
 void block_log_wrapper::reopen_for_writing()
@@ -116,12 +119,15 @@ void block_log_wrapper::reopen_for_writing()
   auto head_log_ptr = get_head_log();
   internal_open_and_init( head_log_ptr, head_log_ptr->get_log_file(), false/*read_only*/,
                           true/*allow_artifacts_regeneration*/ );
+  // hived opens the block log read only first: the post-quantum signature store becomes writable (pruning) here
+  _pq_witnesses.open( _open_args.data_dir / "pq_witnesses", _open_args.pq_signature_retention_blocks, true );
 }
 
 void block_log_wrapper::close_storage()
 {
   // Make one last attempt to clear GC contents.
   dispose_garbage( true/*closing_time*/ );
+  _pq_witnesses.close();
 
   // Simply close remaining logs
   for( auto it = _logs.begin(); it != _logs.end(); ++it )
@@ -189,9 +195,12 @@ std::tuple<std::unique_ptr<char[]>, size_t, block_log_artifacts::block_attribute
 
 void block_log_wrapper::append( const std::shared_ptr<full_block_type>& full_block, const bool is_at_live_sync )
 {
+  // a node that prunes post-quantum signatures keeps them aside for the retention window and logs the block without
+  const std::shared_ptr<full_block_type> to_write = _pq_witnesses.store_and_strip( full_block );
   internal_append( full_block->get_block_num(), 1 /*block_count*/, [&]( block_log_ptr_t log ){
-    log->append( full_block, is_at_live_sync );
+    log->append( to_write, is_at_live_sync );
   });
+  _pq_witnesses.prune( full_block->get_block_num() );
 }
 
 uint64_t block_log_wrapper::append_raw( uint32_t block_num, const char* raw_block_data,
@@ -230,7 +239,7 @@ void block_log_wrapper::flush_head_storage()
 
 std::shared_ptr<full_block_type> block_log_wrapper::head_block() const
 {
-  return get_head_block();
+  return _pq_witnesses.restore( get_head_block() );
 }
 
 uint32_t block_log_wrapper::head_block_num(
@@ -250,7 +259,7 @@ block_id_type block_log_wrapper::head_block_id(
 std::shared_ptr<full_block_type> block_log_wrapper::read_block_by_num( uint32_t block_num ) const
 {
   const block_log_ptr_t log = get_block_log_corresponding_to( block_num );
-  return log ? log->read_block_by_num( block_num ) : std::shared_ptr<full_block_type>();
+  return log ? _pq_witnesses.restore( log->read_block_by_num( block_num ) ) : std::shared_ptr<full_block_type>();
 }
 
 void block_log_wrapper::process_blocks(uint32_t starting_block_number,
@@ -268,8 +277,15 @@ void block_log_wrapper::process_blocks(uint32_t starting_block_number,
     uint32_t last_block_of_part =
       get_part_number_for_block( starting_block_number, _max_blocks_in_log_file ) *
       _max_blocks_in_log_file;
+    // replay normally skips signatures of old blocks, but validate-during-replay checks them: give it the kept ones
+    block_processor_t with_signatures = processor;
+    if( _pq_witnesses.stored_block_count() > 0 )
+      with_signatures = [this, &processor]( const std::shared_ptr<full_block_type>& full_block ) -> bool
+      {
+        return processor( _pq_witnesses.restore( full_block ) );
+      };
     current_log->for_each_block(  starting_block_number, std::min( last_block_of_part, ending_block_number ),
-                                  processor, block_log::for_each_purpose::replay, thread_pool );
+                                  with_signatures, block_log::for_each_purpose::replay, thread_pool );
 
     starting_block_number = last_block_of_part + 1;
   }
@@ -323,7 +339,7 @@ std::shared_ptr<full_block_type> block_log_wrapper::get_block_by_number( uint32_
       "Internal error, block ${block_num} should have been found in block log file", (block_num) );
   }
 
-  return log->read_block_by_num( block_num );
+  return _pq_witnesses.restore( log->read_block_by_num( block_num ) );
 }
 
 std::vector<std::shared_ptr<full_block_type>> block_log_wrapper::fetch_block_range(
@@ -481,7 +497,8 @@ block_log_wrapper::full_block_range_t block_log_wrapper::read_block_range_by_num
 
     starting_block_num += part_result_count;
     count -= part_result_count;
-    result.insert( result.end(), part_result.begin(), part_result.end() );
+    for( const auto& block : part_result )
+      result.push_back( _pq_witnesses.restore( block ) );
   }
 
   return result;
@@ -798,6 +815,8 @@ void block_log_wrapper::wipe_storage_files( const fc::path& dir )
 {
   if( not exists( dir ) )
     return;
+
+  pq_witness_store::wipe( dir / "pq_witnesses" );
 
   if( _block_log_split == LEGACY_SINGLE_FILE_BLOCK_LOG )
   {

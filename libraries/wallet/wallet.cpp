@@ -79,6 +79,62 @@ using hive::chain::full_transaction_type;
 
 namespace hive { namespace wallet {
 
+namespace
+{
+  /// text form of a post-quantum (ML-DSA-44) private key in the wallet: a prefix and the hex 32-byte seed
+  const std::string pq_private_key_prefix( "PQMLDSA44_" );
+
+  bool is_pq_private_key_text( const std::string& text )
+  {
+    return text.rfind( pq_private_key_prefix, 0 ) == 0;
+  }
+
+  hive::protocol::pq_private_key_type pq_private_key_from_text( const std::string& text )
+  {
+    FC_ASSERT( is_pq_private_key_text( text ) && text.size() == pq_private_key_prefix.size() + 64,
+               "Invalid post-quantum private key, expected ${p} followed by 64 hex digits", ("p", pq_private_key_prefix) );
+    return hive::protocol::pq_private_key_type( text.substr( pq_private_key_prefix.size() ) );
+  }
+
+  std::string pq_private_key_to_text( const hive::protocol::pq_private_key_type& key )
+  {
+    return pq_private_key_prefix + key.str();
+  }
+
+  /// text form of a post-quantum memo (ML-KEM-768) private key: a prefix and the hex 32-byte seed
+  const std::string pq_memo_private_key_prefix( "PQMLKEM768_" );
+
+  bool is_pq_memo_private_key_text( const std::string& text )
+  {
+    return text.rfind( pq_memo_private_key_prefix, 0 ) == 0;
+  }
+
+  /// any post-quantum key text (neither is a WIF)
+  bool is_any_pq_private_key_text( const std::string& text )
+  {
+    return is_pq_private_key_text( text ) || is_pq_memo_private_key_text( text );
+  }
+
+  hive::protocol::pq_memo_private_key_type pq_memo_private_key_from_text( const std::string& text )
+  {
+    FC_ASSERT( is_pq_memo_private_key_text( text ) && text.size() == pq_memo_private_key_prefix.size() + 64,
+               "Invalid post-quantum memo key, expected ${p} followed by 64 hex digits", ("p", pq_memo_private_key_prefix) );
+    return hive::protocol::pq_memo_private_key_type( text.substr( pq_memo_private_key_prefix.size() ) );
+  }
+
+  std::string pq_memo_private_key_to_text( const hive::protocol::pq_memo_private_key_type& key )
+  {
+    return pq_memo_private_key_prefix + key.str();
+  }
+
+  fc::sha256 random_sha256()
+  {
+    fc::sha256 result;
+    fc::rand_bytes( result.data(), result.data_size() );
+    return result;
+  }
+}
+
 namespace detail {
 
 template<class T>
@@ -350,9 +406,67 @@ public:
   optional<fc::ecc::private_key>  try_get_private_key(const public_key_type& id)const
   {
     auto it = _keys.find(id);
-    if( it != _keys.end() )
+    if( it != _keys.end() && !is_any_pq_private_key_text( it->second ) ) // post-quantum keys are not WIFs
       return fc::ecc::private_key::wif_to_key( it->second );
     return optional<fc::ecc::private_key>();
+  }
+
+  /// the 32-byte secret behind a memo key the wallet holds: an ML-KEM-768 seed or a secp256k1 private key's secret
+  std::optional< fc::sha256 > try_get_memo_secret( const public_key_type& id )const
+  {
+    auto it = _keys.find( id );
+    if( it == _keys.end() || is_pq_private_key_text( it->second ) )
+      return std::optional< fc::sha256 >();
+    if( is_pq_memo_private_key_text( it->second ) )
+      return pq_memo_private_key_from_text( it->second );
+    fc::optional< fc::ecc::private_key > key = fc::ecc::private_key::wif_to_key( it->second );
+    if( !key )
+      return std::optional< fc::sha256 >();
+    return key->get_secret();
+  }
+
+  /// ML-KEM-768 public key of a post-quantum memo key: from the wallet if it holds the key, else from the registry
+  std::optional< fc::pq::mlkem768::public_key_data > find_pq_memo_public_key( const public_key_type& commitment )const
+  {
+    auto it = _keys.find( commitment );
+    if( it != _keys.end() && is_pq_memo_private_key_text( it->second ) )
+      return fc::pq::mlkem768::public_key_from_seed( pq_memo_private_key_from_text( it->second ) );
+    const auto found = _remote_wallet_bridge_api->find_pq_public_keys( variant( fc::variants{ variant( std::vector< public_key_type >{ commitment } ), variant( true ) } ), LOCK );
+    for( const auto& k : found.keys )
+      if( k.commitment == commitment && k.public_key )
+      {
+        fc::pq::mlkem768::public_key_data key;
+        FC_ASSERT( fc::from_hex( *k.public_key, key.data, key.size() ) == key.size(), "Malformed memo key from the node" );
+        FC_ASSERT( hive::protocol::pq_memo_key_commitment( key ) == commitment, "Memo key from the node does not match its commitment" );
+        return key;
+      }
+    return std::optional< fc::pq::mlkem768::public_key_data >();
+  }
+
+  /// Encrypts memo (starting with #) from the account `from` to the memo key `to_key`, whatever kind either key is:
+  /// to a post-quantum memo key with ML-KEM-768, to a secp256k1 memo key as memos are encrypted today (a sender whose
+  /// own memo key is post-quantum uses its companion secp256k1 key then).
+  std::string encrypt_memo( const database_api::api_account_object& from, const public_key_type& to_key, const std::string& memo )
+  {
+    protocol::crypto_memo cm;
+    if( hive::protocol::is_pq_memo_key_commitment( to_key ) )
+    {
+      const std::optional< fc::sha256 > sender_secret = try_get_memo_secret( from.memo_key );
+      FC_ASSERT( sender_secret, "The wallet does not hold the memo key of ${a}", ("a", from.name) );
+      const auto recipient = find_pq_memo_public_key( to_key );
+      FC_ASSERT( recipient, "The recipient's post-quantum memo key is not registered yet, so no memo can be encrypted to it" );
+      const std::string result = cm.encrypt_pq( from.memo_key, *sender_secret, *recipient, memo, random_sha256() );
+      FC_ASSERT( result.size() < HIVE_MAX_MEMO_SIZE, "Memo too long for a post-quantum memo (${n} characters encrypted, "
+                 "limit ${l}); post-quantum memos hold about 285 bytes of text", ("n", result.size())("l", HIVE_MAX_MEMO_SIZE) );
+      return result;
+    }
+    if( hive::protocol::is_pq_memo_key_commitment( from.memo_key ) )
+    {
+      auto it = _keys.find( from.memo_key );
+      FC_ASSERT( it != _keys.end(), "The wallet does not hold the memo key of ${a}", ("a", from.name) );
+      return cm.encrypt( hive::protocol::pq_memo_companion_key( pq_memo_private_key_from_text( it->second ) ), to_key, memo );
+    }
+    return cm.encrypt( get_private_key( from.memo_key ), to_key, memo );
   }
 
   fc::ecc::private_key              get_private_key(const public_key_type& id)const
@@ -376,6 +490,20 @@ public:
   // @returns either true or false if the key has been successfully added to the storage
   bool import_key(const string& wif_key)
   {
+    if( is_pq_private_key_text( wif_key ) )
+    {
+      // stored under its key commitment, which is what authorities list
+      const auto pq_key = pq_private_key_from_text( wif_key );
+      return _keys.emplace( hive::protocol::pq_key_commitment( pq_key ), wif_key ).second;
+    }
+    if( is_pq_memo_private_key_text( wif_key ) )
+    {
+      // stored under its memo key commitment, and its companion secp256k1 key too (memos to classic memo keys)
+      const auto memo_key = pq_memo_private_key_from_text( wif_key );
+      const fc::ecc::private_key companion = hive::protocol::pq_memo_companion_key( memo_key );
+      _keys.emplace( companion.get_public_key(), companion.key_to_wif() );
+      return _keys.emplace( hive::protocol::pq_memo_key_commitment( memo_key ), wif_key ).second;
+    }
     fc::optional<fc::ecc::private_key> optional_private_key = fc::ecc::private_key::wif_to_key(wif_key);
     if( !optional_private_key )
       FC_THROW("Invalid private key");
@@ -595,10 +723,16 @@ public:
     //idump((_keys));
     flat_set< public_key_type > available_keys;
     flat_map< public_key_type, fc::ecc::private_key > available_private_keys;
+    flat_map< public_key_type, hive::protocol::pq_private_key_type > available_pq_keys;
     for( const public_key_type& key : approving_key_set )
     {
       auto it = _keys.find(key);
-      if( it != _keys.end() )
+      if( it != _keys.end() && is_pq_private_key_text( it->second ) )
+      {
+        available_keys.insert(key);
+        available_pq_keys[key] = pq_private_key_from_text( it->second );
+      }
+      else if( it != _keys.end() && !is_pq_memo_private_key_text( it->second ) )
       {
         fc::optional<fc::ecc::private_key> privkey = fc::ecc::private_key::wif_to_key( it->second );
         FC_ASSERT( privkey.valid(), "Malformed private key in _keys" );
@@ -608,6 +742,19 @@ public:
     }
 
     std::vector<hive::protocol::private_key_type> keys_to_sign;
+    std::vector<hive::protocol::pq_private_key_type> pq_keys_to_sign;
+    auto use_key = [&]( const public_key_type& k )
+    {
+      auto pq = available_pq_keys.find(k);
+      if( pq != available_pq_keys.end() )
+      {
+        pq_keys_to_sign.push_back(pq->second);
+        return;
+      }
+      auto it = available_private_keys.find(k);
+      FC_ASSERT( it != available_private_keys.end() );
+      keys_to_sign.push_back(it->second);
+    };
 
     if( collector.automatic_detection_enabled() )
     {
@@ -628,25 +775,41 @@ public:
         );
 
       for( const public_key_type& k : minimal_signing_keys )
-      {
-        auto it = available_private_keys.find(k);
-        FC_ASSERT( it != available_private_keys.end() );
-
-        keys_to_sign.push_back(it->second);
-      }
+        use_key( k );
     }
     else
     {
       for( const public_key_type& k : available_keys )
-      {
-        auto it = available_private_keys.find(k);
-        FC_ASSERT( it != available_private_keys.end() );
-
-        keys_to_sign.push_back(it->second);
-      }
+        use_key( k );
     }
 
-    new_tx->sign_transaction(keys_to_sign, _hive_chain_id, _chosen_transaction_serialization);
+    // Post-quantum keys: the first transaction a key signs has to carry its public key (key registration, part of what
+    // is signed). Offline the wallet cannot know whether the chain has it, so it registers; when broadcasting it first
+    // tries without and registers on "Unknown post-quantum key", since a registration costs ~1.3 KB.
+    const signed_transaction unsigned_tx = new_tx->get_transaction();
+    auto build_signed = [&]( bool register_pq_keys ) -> full_transaction_ptr
+    {
+      signed_transaction stx = unsigned_tx;
+      if( register_pq_keys )
+        for( const auto& k : pq_keys_to_sign )
+          if( _registered_pq_keys.count( hive::protocol::pq_key_commitment( k ) ) == 0 )
+            hive::protocol::register_pq_key( stx, k );
+      auto ftx = hive::chain::full_transaction_type::create_from_signed_transaction( stx, _chosen_transaction_serialization, false );
+      ftx->sign_transaction( keys_to_sign, _hive_chain_id, _chosen_transaction_serialization );
+      if( pq_keys_to_sign.empty() )
+        return ftx;
+      signed_transaction signed_tx = ftx->get_transaction();
+      // signer list and signatures are outside the signed digest, so they go on after the ECDSA signatures
+      for( const auto& k : pq_keys_to_sign )
+        hive::protocol::sign_pq( signed_tx, k, _hive_chain_id, _chosen_transaction_serialization );
+      return hive::chain::full_transaction_type::create_from_signed_transaction( signed_tx, _chosen_transaction_serialization, false );
+    };
+    auto remember_pq_keys = [&]()
+    {
+      for( const auto& k : pq_keys_to_sign )
+        _registered_pq_keys.insert( hive::protocol::pq_key_commitment( k ) );
+    };
+    new_tx = build_signed( !broadcast );
 
     dump_transaction(*new_tx);
 
@@ -655,17 +818,32 @@ public:
         auto v = _remote_wallet_bridge_api->get_version({}, LOCK);
         FC_ASSERT(std::string(_hive_chain_id) == v["chain_id"], "chain id on wallet does not mach chain id on node");
 
-        if( blocking )
+        auto do_broadcast = [&]() -> annotated_signed_transaction_ex
         {
-          auto result = _remote_wallet_bridge_api->broadcast_transaction_synchronous( vector<variant>{{variant(new_tx->get_transaction())}}, LOCK );
-          annotated_signed_transaction_ex rtrx(new_tx->get_transaction(), new_tx->get_transaction_id(), result.block_num, result.trx_num, result.rc_cost);
-          return rtrx;
-        }
-        else
-        {
+          if( blocking )
+          {
+            auto result = _remote_wallet_bridge_api->broadcast_transaction_synchronous( vector<variant>{{variant(new_tx->get_transaction())}}, LOCK );
+            return annotated_signed_transaction_ex(new_tx->get_transaction(), new_tx->get_transaction_id(), result.block_num, result.trx_num, result.rc_cost);
+          }
           _remote_wallet_bridge_api->broadcast_transaction( vector<variant>{{variant(new_tx->get_transaction())}}, LOCK );
-          annotated_signed_transaction_ex _result(new_tx->get_transaction(), new_tx->get_transaction_id());
-          return _result;
+          return annotated_signed_transaction_ex(new_tx->get_transaction(), new_tx->get_transaction_id());
+        };
+        try
+        {
+          auto result = do_broadcast();
+          remember_pq_keys();
+          return result;
+        }
+        catch( const fc::exception& e )
+        {
+          if( pq_keys_to_sign.empty() || e.to_detail_string().find( "Unknown post-quantum key" ) == std::string::npos )
+            throw;
+          ilog( "Post-quantum key not on chain yet, registering it in the transaction" );
+          new_tx = build_signed( true );
+          dump_transaction(*new_tx);
+          auto result = do_broadcast();
+          remember_pq_keys();
+          return result;
         }
       }
       catch (const fc::exception& e)
@@ -805,6 +983,7 @@ public:
   chain_id_type                                             _hive_chain_id;
   transaction_serialization_type                            _chosen_transaction_serialization;
   map<public_key_type,string>                               _keys;
+  std::set<public_key_type>                                 _registered_pq_keys; ///< post-quantum keys seen on chain (no registration needed)
   fc::sha512                                                _checksum;
   fc::api< hive::plugins::wallet_bridge_api::wallet_bridge_api > _remote_wallet_bridge_api;
   uint32_t                                                  _tx_expiration_seconds = 30;
@@ -1148,7 +1327,77 @@ map<public_key_type, string> wallet_api::list_keys()
 
 string wallet_api::get_private_key( public_key_type pubkey )const
 {
+  auto it = my->_keys.find( pubkey );
+  if( it != my->_keys.end() && is_any_pq_private_key_text( it->second ) )
+    return it->second;
   return my->get_private_key( pubkey ).key_to_wif();
+}
+
+pair<public_key_type,string> wallet_api::get_pq_memo_private_key_from_password( const string& account, const string& password )const
+{
+  FC_ASSERT( !( account + password ).empty() );
+  const auto key = hive::protocol::derive_pq_memo_private_key( account, password );
+  return std::make_pair( hive::protocol::pq_memo_key_commitment( key ), pq_memo_private_key_to_text( key ) );
+}
+
+pair<public_key_type,string> wallet_api::get_pq_memo_twin_private_key( const string& wif_key )const
+{
+  fc::optional<fc::ecc::private_key> ecc_key = fc::ecc::private_key::wif_to_key( wif_key );
+  FC_ASSERT( ecc_key.valid(), "Invalid private key" );
+  const auto key = hive::protocol::derive_pq_memo_private_key( *ecc_key );
+  return std::make_pair( hive::protocol::pq_memo_key_commitment( key ), pq_memo_private_key_to_text( key ) );
+}
+
+string wallet_api::sign_message( public_key_type key, const string& message )const
+{
+  FC_ASSERT( !is_locked() );
+  const fc::sha256 digest = fc::sha256::hash( message );
+  auto it = my->_keys.find( key );
+  FC_ASSERT( it != my->_keys.end(), "The wallet does not hold the private key of ${k}", ("k", key) );
+  if( is_pq_private_key_text( it->second ) )
+    return hive::protocol::pq_message_signature_to_string(
+      hive::protocol::sign_pq_message( digest, pq_private_key_from_text( it->second ), true ) );
+  FC_ASSERT( !is_pq_memo_private_key_text( it->second ), "A post-quantum memo key cannot sign" );
+  return fc::to_hex( (const char*)my->get_private_key( key ).sign_compact( digest ).begin(), sizeof( signature_type ) );
+}
+
+bool wallet_api::verify_message( const string& account, const string& level, const string& message, const string& signature )const
+{
+  my->require_online();
+  database_api::verify_signatures_args args;
+  args.hash = fc::sha256::hash( message );
+  if( signature.size() == 2 * sizeof( signature_type ) )
+  {
+    signature_type sig;
+    FC_ASSERT( fc::from_hex( signature, (char*)sig.begin(), sig.size() ) == sig.size(), "Malformed signature" );
+    args.signatures.push_back( sig );
+  }
+  else
+    args.pq_signatures.push_back( hive::protocol::pq_message_signature_from_string( signature ) );
+  if( level == "owner" )
+    args.required_owner.push_back( account );
+  else if( level == "active" )
+    args.required_active.push_back( account );
+  else if( level == "posting" )
+    args.required_posting.push_back( account );
+  else
+    FC_THROW( "level must be owner, active or posting" );
+  return my->_remote_wallet_bridge_api->verify_signatures( variant( fc::variants{ variant( args ) } ), LOCK ).valid;
+}
+
+pair<public_key_type,string> wallet_api::get_pq_private_key_from_password( const string& account, const string& role, const string& password )const
+{
+  FC_ASSERT( !( account + role + password ).empty() );
+  const auto key = hive::protocol::derive_pq_private_key( account, role, password );
+  return std::make_pair( hive::protocol::pq_key_commitment( key ), pq_private_key_to_text( key ) );
+}
+
+pair<public_key_type,string> wallet_api::get_pq_twin_private_key( const string& wif_key )const
+{
+  fc::optional<fc::ecc::private_key> ecc_key = fc::ecc::private_key::wif_to_key( wif_key );
+  FC_ASSERT( ecc_key.valid(), "Invalid private key" );
+  const auto key = hive::protocol::derive_pq_private_key( *ecc_key );
+  return std::make_pair( hive::protocol::pq_key_commitment( key ), pq_private_key_to_text( key ) );
 }
 
 pair<public_key_type,string> wallet_api::get_private_key_from_password( const string& account, const string& role, const string& password )const {
@@ -1272,8 +1521,7 @@ wallet_signed_transaction wallet_api::create_funded_account_with_keys(
       if( memo.size() > 0 && memo[0] == '#' )
       {
          auto from_account = get_account( creator ).value;
-         protocol::crypto_memo _cm;
-         transfer_op.memo = _cm.encrypt( my->get_private_key( from_account.memo_key ), memo_key, memo );
+         transfer_op.memo = my->encrypt_memo( from_account, memo_key, memo );
       }
       else
       {
@@ -1660,6 +1908,15 @@ wallet_signed_transaction wallet_api::update_account_memo_key(
 
   signed_transaction tx;
   tx.operations.push_back(op);
+  // a post-quantum memo key goes on chain with the transaction that makes it the memo key, so others can encrypt to it
+  if( hive::protocol::is_pq_memo_key_commitment( key ) )
+  {
+    const auto memo_public_key = my->find_pq_memo_public_key( key );
+    FC_ASSERT( memo_public_key, "Import the post-quantum memo key first (import_key PQMLKEM768_...)" );
+    const auto registered = my->_remote_wallet_bridge_api->find_pq_public_keys( variant( fc::variants{ variant( std::vector< public_key_type >{ key } ) } ), LOCK );
+    if( registered.keys.empty() )
+      hive::protocol::register_pq_memo_key( tx, *memo_public_key );
+  }
   tx.validate();
 
   return { my->sign_transaction( tx, broadcast ) };
@@ -1901,8 +2158,7 @@ string wallet_api::get_encrypted_memo( const string& from, const string& to, con
     auto from_account = get_account( from ).value;
     auto to_account   = get_account( to ).value;
 
-    protocol::crypto_memo _cm;
-    return _cm.encrypt( my->get_private_key( from_account.memo_key ), to_account.memo_key, memo );
+    return my->encrypt_memo( from_account, to_account.memo_key, memo );
   }
   else
   {
@@ -2296,6 +2552,12 @@ string wallet_api::decrypt_memo( string encrypted_memo )
   if( !is_locked() && encrypted_memo.size() && encrypted_memo[0] == '#' )
   {
     protocol::crypto_memo _cm;
+    if( protocol::crypto_memo::is_pq_memo( encrypted_memo ) )
+    {
+      const auto decrypted = _cm.decrypt_pq( [&]( const public_key_type& key ) { return my->try_get_memo_secret( key ); },
+                                             encrypted_memo );
+      return decrypted ? *decrypted : encrypted_memo;
+    }
     return _cm.decrypt(
       [&]( const public_key_type& key ) { return my->try_get_private_key( key ); },
       encrypted_memo

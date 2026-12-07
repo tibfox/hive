@@ -19,7 +19,8 @@ namespace hive { namespace chain {
 
 clean_database_fixture::clean_database_fixture(
   uint16_t shared_file_size_in_mb, fc::optional<uint32_t> hardfork, bool init_ah_plugin, int block_log_split,
-  const HIVE_asset& init_hive_supply, const HBD_asset& init_hbd_supply, const HIVE_asset& init_vesting_supply )
+  const HIVE_asset& init_hive_supply, const HBD_asset& init_hbd_supply, const HIVE_asset& init_vesting_supply,
+  const config_arg_override_t& extra_config )
 {
   try {
 
@@ -31,35 +32,23 @@ clean_database_fixture::clean_database_fixture(
     configuration_data.set_init_witnesses( init_witnesses );
   }
 
+  config_arg_override_t config = {
+    config_line_t( { "shared-file-size",
+      { std::to_string( 1024 * 1024 * shared_file_size_in_mb ) } }
+    ),
+    config_line_t( { "block-log-split",
+      { std::to_string( block_log_split ) } }
+    )
+  };
+  config.insert( config.end(), extra_config.begin(), extra_config.end() );
   if( init_ah_plugin )
   {
-    postponed_init(
-      {
-        config_line_t( { "plugin",
-          { HIVE_ACCOUNT_HISTORY_ROCKSDB_PLUGIN_NAME } }
-        ),
-        config_line_t( { "shared-file-size",
-          { std::to_string( 1024 * 1024 * shared_file_size_in_mb ) } }
-        ),
-        config_line_t( { "block-log-split",
-          { std::to_string( block_log_split ) } }
-        )
-      },
-      &ah_plugin
-    );
+    config.insert( config.begin(), config_line_t( { "plugin", { HIVE_ACCOUNT_HISTORY_ROCKSDB_PLUGIN_NAME } } ) );
+    postponed_init( config, &ah_plugin );
   }
   else
   {
-    postponed_init(
-      {
-        config_line_t( { "shared-file-size",
-          { std::to_string( 1024 * 1024 * shared_file_size_in_mb ) } }
-        ),
-        config_line_t( { "block-log-split",
-          { std::to_string( block_log_split ) } }
-        )
-      }
-    );
+    postponed_init( config );
   }
 
   init_account_pub_key = init_account_priv_key.get_public_key();

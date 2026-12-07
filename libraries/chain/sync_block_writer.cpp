@@ -118,6 +118,11 @@ void sync_block_writer::check_merkle_root( const full_block_type& full_block, ui
     HIVE_ASSERT( is_acceptable_merkle_root( full_block.get_block_num(), header_merkle_root, merkle_root ),
       block_body_mismatch_exception, "Block body does not match the transaction_merkle_root of its header",
       ( "block_num", full_block.get_block_num() )( "id", full_block.get_block_id() )( header_merkle_root )( merkle_root ) );
+    // post-quantum signatures are outside the transaction merkle root: check them against pq_witness_root here too,
+    // so an altered or pruned copy is refused the same way (block_body_mismatch_exception) before it enters fork_db
+    _db.validate_pq_witness_root( full_block, skip );
+    // so is a post-quantum producer signature, which is not in the block id either
+    _db.validate_pq_block_signature( full_block, skip );
   }
 }
 

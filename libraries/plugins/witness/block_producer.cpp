@@ -39,10 +39,8 @@ void block_producer::_generate_block( chain::generate_block_flow_control* genera
   string scheduled_witness = _db.get_scheduled_witness( slot_num );
   FC_ASSERT( scheduled_witness == witness_owner );
 
-  const auto& witness_obj = _db.get_witness( witness_owner );
-
-  if( !(skip & chain::database::skip_witness_signature) )
-    FC_ASSERT( witness_obj.signing_key == block_signing_private_key.get_public_key() );
+  // read with the pending transactions applied; apply_pending_transactions() replaces it with the key at the head
+  _head_signing_key = _db.get_witness( witness_owner ).signing_key;
 
   chain::signed_block_header pending_block_header;
 
@@ -64,10 +62,34 @@ void block_producer::_generate_block( chain::generate_block_flow_control* genera
   // However, the push_block() call below will re-create the
   // _pending_tx_session.
 
-  const fc::ecc::private_key* signer = (skip & chain::database::skip_witness_signature) ? nullptr : &block_signing_private_key;
+  // The block is checked against the witness's signing key at the head, before the block's own transactions. The key
+  // chosen in advance may be another one when a pending transaction (now in this block) changes it: then sign with
+  // the key the head has, if this producer holds it.
+  const bool sign = !(skip & chain::database::skip_witness_signature);
+  fc::ecc::private_key ecc_key = block_signing_private_key;
+  std::optional< hive::protocol::pq_private_key_type > pq_key = generate_block_ctrl->get_pq_block_signing_private_key();
+  auto signs_with_head_key = [&]()
+  {
+    return pq_key ? hive::protocol::pq_key_commitment( *pq_key ) == _head_signing_key
+                  : chain::public_key_type( ecc_key.get_public_key() ) == _head_signing_key;
+  };
+  if( sign && !signs_with_head_key() && generate_block_ctrl->get_signing_key_finder() )
+  {
+    fc::ecc::private_key found_ecc;
+    std::optional< hive::protocol::pq_private_key_type > found_pq;
+    if( generate_block_ctrl->get_signing_key_finder()( _head_signing_key, found_ecc, found_pq ) )
+    {
+      ecc_key = found_ecc;
+      pq_key = found_pq;
+    }
+  }
+  if( sign )
+    FC_ASSERT( signs_with_head_key(), "No private key for ${w}'s signing key ${k}", ("w", witness_owner)("k", _head_signing_key) );
+  const fc::ecc::private_key* signer = sign && !pq_key ? &ecc_key : nullptr;
+  const hive::protocol::pq_private_key_type* pq_signer = sign && pq_key ? &*pq_key : nullptr;
 
   std::shared_ptr<hive::chain::full_block_type> full_pending_block = 
-    hive::chain::full_block_type::create_from_block_header_and_transactions(pending_block_header, full_transactions, signer);
+    hive::chain::full_block_type::create_from_block_header_and_transactions(pending_block_header, full_transactions, signer, pq_signer);
 
   // TODO:  Move this to _push_block() so session is restored.
   if( !(skip & chain::database::skip_block_size_check) )
@@ -135,6 +157,9 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
   //included in uncorrected pack_size; in practice total_block_size will overshoot actual pack_size by 4 or 3 bytes, maybe
   //2 bytes if we ever allow blocks big enough to accomodate over 16k transactions (15 or more bits needed for size)
   size_t total_block_size = fc::raw::pack_size(pending_block_header) + 4;
+  size_t raw_block_size = total_block_size;
+  bool has_pq_witness_root = false;
+  const size_t pq_witness_root_extension_size = fc::raw::pack_size( hive::protocol::block_header_extensions( hive::protocol::pq_witness_root() ) );
   const auto& gpo = _db.get_dynamic_global_properties();
   uint64_t maximum_block_size = gpo.get_maximum_block_size();
 
@@ -151,6 +176,8 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
   //
   auto& _pending_tx_session = _db.pending_transaction_session();
   _pending_tx_session.reset();
+  // the state is the head's now: the witness's signing key here is the one the block is checked against
+  _head_signing_key = _db.get_witness( witness_owner ).signing_key;
   _pending_tx_session.emplace( _db.start_undo_session(), _db.start_undo_session() );
 
   /// modify current witness so transaction evaluators can know who included the transaction
@@ -189,10 +216,15 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
       continue;
     }
 
-    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_size();
+    // weight: post-quantum signature bytes count a quarter; the first transaction carrying them also adds the
+    // pq_witness_root header extension
+    const size_t witness_size = full_transaction->get_pq_witness_size(); // non-zero: the block needs a pq_witness_root
+    const size_t witness_root_size = ( witness_size && !has_pq_witness_root ) ? pq_witness_root_extension_size : 0;
+    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_weight() + witness_root_size;
+    uint64_t new_raw_size = raw_block_size + full_transaction->get_transaction_size() + witness_root_size;
 
     // ignore transaction if it would make block too big
-    if( new_total_size >= maximum_block_size )
+    if( new_total_size >= maximum_block_size || new_raw_size > HIVE_MAX_BLOCK_SIZE )
     {
       ++unused_tx_count;
       continue;
@@ -211,6 +243,8 @@ void block_producer::apply_pending_transactions(const chain::account_name_type& 
       _db._pending_tx_index.emplace( trx_id );
 
       total_block_size = new_total_size;
+      raw_block_size = new_raw_size;
+      has_pq_witness_root = has_pq_witness_root || witness_size;
       full_transactions.push_back(full_transaction);
     }
     catch( const fc::exception& e )
@@ -245,6 +279,9 @@ void block_producer::fill_block_with_transactions( const chain::account_name_typ
   //that saves time on undo sessions and transaction reapplications
 
   size_t total_block_size = fc::raw::pack_size( pending_block_header ) + 4;
+  size_t raw_block_size = total_block_size;
+  bool has_pq_witness_root = false;
+  const size_t pq_witness_root_extension_size = fc::raw::pack_size( hive::protocol::block_header_extensions( hive::protocol::pq_witness_root() ) );
   const auto& gpo = _db.get_dynamic_global_properties();
   uint64_t maximum_block_size = gpo.get_maximum_block_size();
 
@@ -258,13 +295,18 @@ void block_producer::fill_block_with_transactions( const chain::account_name_typ
       continue;
     }
 
-    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_size();
+    const size_t witness_size = full_transaction->get_pq_witness_size(); // non-zero: the block needs a pq_witness_root
+    const size_t witness_root_size = ( witness_size && !has_pq_witness_root ) ? pq_witness_root_extension_size : 0;
+    uint64_t new_total_size = total_block_size + full_transaction->get_transaction_weight() + witness_root_size;
+    uint64_t new_raw_size = raw_block_size + full_transaction->get_transaction_size() + witness_root_size;
 
     // stop the process if it would make block too big
-    if( new_total_size >= maximum_block_size )
+    if( new_total_size >= maximum_block_size || new_raw_size > HIVE_MAX_BLOCK_SIZE )
       break;
 
     total_block_size = new_total_size;
+    raw_block_size = new_raw_size;
+    has_pq_witness_root = has_pq_witness_root || witness_size;
     full_transactions.push_back( full_transaction );
   }
 }

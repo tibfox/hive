@@ -221,7 +221,7 @@ struct extended_signed_block_header : public hive::protocol::signed_block_header
 
   extended_signed_block_header(const hive::chain::full_block_type &full_block) : hive::protocol::signed_block_header(full_block.get_block_header()),
                                                                                  block_id(full_block.get_block_id()),
-                                                                                 signing_key(full_block.get_signing_key()) {}
+                                                                                 signing_key(full_block.get_producer_key()) {}
 };
 
 struct extended_signed_block : public extended_signed_block_header

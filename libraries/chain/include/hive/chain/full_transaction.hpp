@@ -40,7 +40,8 @@ struct full_transaction_type
 
     mutable std::mutex results_mutex; // single mutex used to guard writes to any data
 
-    mutable hive::protocol::digest_type merkle_digest; // transaction hash used for calculating block's merkle root
+    mutable hive::protocol::digest_type merkle_digest; // transaction hash used for calculating block's merkle root (without post-quantum signatures)
+    mutable hive::protocol::digest_type witness_digest; // hash of all serialized bytes, post-quantum signatures included (cache key, pq_witness_root leaf)
     mutable hive::protocol::digest_type digest; // hash used for generating transaction id
 
     mutable fc::exception_ptr validation_exception; // if validate() threw, this is what it threw 
@@ -93,6 +94,7 @@ struct full_transaction_type
     mutable bool is_privileged = false; // true if transaction is supposed to be put in front of pending list
 
     mutable std::atomic<bool> has_merkle_digest = { false };
+    mutable std::atomic<bool> has_witness_digest = { false };
     mutable std::atomic<bool> has_legacy_transaction_message_hash = { false };
     mutable std::atomic<bool> has_digest_and_transaction_id = { false };
     mutable std::atomic<bool> validation_attempted = { false }; // true if validate() has been called & cached
@@ -121,6 +123,13 @@ struct full_transaction_type
     void  set_is_in_cache() { is_in_cache = true; }
     const signed_transaction& get_transaction() const;
     const hive::protocol::digest_type& get_merkle_digest() const;
+    const hive::protocol::digest_type& get_witness_digest() const;
+    /// signature digest the keys were checked against (computes the signature keys if not done yet)
+    const hive::protocol::digest_type& get_sig_digest() const;
+    /// packed size of the post-quantum signatures (witness bytes), 0 without them
+    size_t get_pq_witness_size() const;
+    /// size counted toward size limits and RC: get_transaction_size() with witness bytes scaled down
+    size_t get_transaction_weight() const;
     const hive::protocol::digest_type& get_digest() const;
     hive::protocol::digest_type compute_sig_digest(const chain_id_type& chain_id) const;
     const fc::ripemd160& get_legacy_transaction_message_hash() const;
@@ -148,6 +157,11 @@ struct full_transaction_type
       const serialized_transaction_data& serialized_transaction = get_serialized_transaction();
       datastream.write(serialized_transaction.begin, serialized_transaction.signed_transaction_end - serialized_transaction.begin);
     }
+
+    /// the serialized transaction without its post-quantum signatures (what a node that prunes them stores)
+    std::vector<char> get_serialized_transaction_without_pq_signatures() const;
+    /// the serialized transaction with the given post-quantum signatures put back (it must not carry any)
+    std::vector<char> get_serialized_transaction_with_pq_signatures(const hive::protocol::pq_signatures_extension& signatures) const;
 
     /// Allows to sign transaction and append signature to the underlying signed_transaction::signatures container;
     void sign_transaction(const std::vector<hive::protocol::private_key_type>& keys, const chain_id_type& chain_id,
